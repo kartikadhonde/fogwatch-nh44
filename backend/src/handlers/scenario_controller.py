@@ -12,9 +12,7 @@ def reset_all() -> None:
     for d in ("NB", "SB"):
         get_table("cells").delete_partition(f"NH44#{d}")
         get_table("corridors").delete_partition(f"NH44#{d}")
-    vt = get_table("vehicles")
-    for pk in {k[0] for k in list(vt.items)}:
-        vt.delete_partition(pk)
+    get_table("vehicles").clear_all()
     get_table("corridors").drain_stream()
 
 

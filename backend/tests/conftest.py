@@ -11,6 +11,7 @@ from common import clock, metrics, store
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     monkeypatch.setenv("INGESTION_TRANSPORT", "LOCAL")
+    monkeypatch.setenv("STORE_BACKEND", "LOCAL")
     monkeypatch.setenv("ALLOWED_ORIGIN", "*")
     store.reset_store()
     metrics.reset_metrics()

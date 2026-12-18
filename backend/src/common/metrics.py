@@ -1,7 +1,12 @@
-"""Non-fatal metrics. Local mode keeps in-memory counters (CloudWatch later)."""
+"""Non-fatal metrics. Local mode keeps counters; AWS Lambda mode also emits CloudWatch EMF."""
 from __future__ import annotations
 
+import json
 import logging
+import os
+
+from common.clock import now_ms
+from common.config import get_settings
 
 COUNTERS: dict[str, float] = {}
 log = logging.getLogger("fogwatch.metrics")
@@ -10,6 +15,22 @@ log = logging.getLogger("fogwatch.metrics")
 def emit_metric(name: str, value: float = 1, unit: str = "Count", dimensions: dict | None = None) -> None:
     try:
         COUNTERS[name] = COUNTERS.get(name, 0) + value
+        s = get_settings()
+        if s.store_backend == "DYNAMODB" or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+            dims = dimensions or {"Corridor": "NH44"}
+            emf = {
+                "_aws": {
+                    "Timestamp": now_ms(),
+                    "CloudWatchMetrics": [{
+                        "Namespace": s.cloudwatch_namespace,
+                        "Dimensions": [list(dims.keys())],
+                        "Metrics": [{"Name": name, "Unit": unit}],
+                    }],
+                },
+                **dims,
+                name: value,
+            }
+            print(json.dumps(emf))
     except Exception:  # observability must never break the pipeline
         log.exception("metric emit failed")
 

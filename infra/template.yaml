@@ -1,0 +1,1116 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  FogWatch NH-44 serverless fog detection and upstream driver alerting stack -
+  uses API Gateway HTTP API, SQS buffering, Lambda Event Functions, DynamoDB Streams,
+  SNS bilingual alerting, EventBridge Scheduler, and S3+CloudFront SPA hosting.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: API Gateway v2 -> SQS -> FogAggregator Lambda -> DynamoDB Streams -> AlertEngine Lambda -> SNS; S3+CloudFront SPA
+    must:
+      - TelemetryQueue VisibilityTimeout >= 6x FogAggregator timeout
+      - Keep DynamoDB tables and S3 buckets retained on stack delete
+      - Enforce TLS-only policies on S3 buckets and SQS queues
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment tag.
+  ArtifactsBucket:
+    Type: String
+    MinLength: 3
+    Description: S3 bucket holding zipped backend Lambda deployment packages.
+  CodeKey:
+    Type: String
+    MinLength: 1
+    Description: S3 object key for the backend Lambda deployment zip.
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: CORS Access-Control-Allow-Origin header returned by API Lambdas.
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address to subscribe to SNS fog alert notifications.
+  EnableCloudFront:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Set true if AWS CloudFront distribution creation is enabled on this account.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+  UseCloudFront: !Equals [!Ref EnableCloudFront, 'true']
+
+Resources:
+  # --- Stateful DynamoDB tables ---
+  CellStateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: stores per-km directional traffic stats, four fog signals, and rolling vehicle samples
+        must:
+          - corridor_dir(S) HASH + km_index(N) RANGE matches store.py and fog_aggregator queries
+        mutable: must-never-change
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl_epoch
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: corridor_dir
+          AttributeType: S
+        - AttributeName: km_index
+          AttributeType: N
+      KeySchema:
+        - AttributeName: corridor_dir
+          KeyType: HASH
+        - AttributeName: km_index
+          KeyType: RANGE
+
+  FogCorridorsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: tracks merged fog corridors with hysteresis and drives AlertEngine via DynamoDB Streams
+        must:
+          - StreamViewType NEW_AND_OLD_IMAGES required for AlertEngine stream filtering & payload
+        mutable: must-never-change
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl_epoch
+        Enabled: true
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      AttributeDefinitions:
+        - AttributeName: corridor_dir
+          AttributeType: S
+        - AttributeName: corridor_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: corridor_dir
+          KeyType: HASH
+        - AttributeName: corridor_id
+          KeyType: RANGE
+
+  VehicleStateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: single-table store for latest vehicle positions (GSI1 by km), alert dedup locks, and alert log
+        must:
+          - GSI1 gsi1_pk(S) + gsi1_sk(N) required for upstream arrival-cone range queries
+        mutable: must-never-change
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl_epoch
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+        - AttributeName: gsi1_pk
+          AttributeType: S
+        - AttributeName: gsi1_sk
+          AttributeType: N
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: gsi1_pk
+              KeyType: HASH
+            - AttributeName: gsi1_sk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # --- Messaging: SQS FIFO ingestion + DLQs + SNS alerting ---
+  TelemetryDLQ:
+    Type: AWS::SQS::Queue
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: FIFO DLQ matching TelemetryQueue to capture telemetry records failing FogAggregator after 3 receive attempts
+        must:
+          - FifoQueue true to accept redrives from FIFO TelemetryQueue
+          - SSE-SQS enabled; TLS enforced via TelemetryDLQTlsPolicy
+    Properties:
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  TelemetryQueue:
+    Type: AWS::SQS::Queue
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: FIFO queue with MessageGroupId NH44 serializes FogAggregator writes across concurrent HTTP batches without reserving Lambda concurrency
+        must:
+          - VisibilityTimeout (180s) >= 6x FogAggregator timeout (30s)
+          - FifoQueue true preserves strict per-corridor ordering and prevents cell read-modify-write races
+        mutable: change-with-constraints
+    Properties:
+      FifoQueue: true
+      ContentBasedDeduplication: false
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 180
+      ReceiveMessageWaitTimeSeconds: 20
+      MessageRetentionPeriod: 86400
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt TelemetryDLQ.Arn
+        maxReceiveCount: 3
+
+  LambdaFailureQueue:
+    Type: AWS::SQS::Queue
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: DLQ destination for failed AlertEngine DynamoDB Stream batches and DecaySweeper scheduled invokes
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  TelemetryQueueTlsPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: enforces HTTPS-only transport on TelemetryQueue (one resource per SQS policy statement)
+        must:
+          - keep aws:SecureTransport false deny
+    Properties:
+      Queues:
+        - !Ref TelemetryQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt TelemetryQueue.Arn
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  TelemetryDLQTlsPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: enforces HTTPS-only transport on TelemetryDLQ
+        must:
+          - keep aws:SecureTransport false deny
+    Properties:
+      Queues:
+        - !Ref TelemetryDLQ
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt TelemetryDLQ.Arn
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  LambdaFailureQueueTlsPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: enforces HTTPS-only transport on LambdaFailureQueue
+        must:
+          - keep aws:SecureTransport false deny
+    Properties:
+      Queues:
+        - !Ref LambdaFailureQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt LambdaFailureQueue.Arn
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  FogAlertsTopic:
+    Type: AWS::SNS::Topic
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: fan-out topic for bilingual English/Hindi upstream driver alerts; KMS encrypted at rest
+        must:
+          - KmsMasterKeyId set for encryption at rest
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-fog-alerts'
+      KmsMasterKeyId: alias/aws/sns
+
+  FogAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref FogAlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # --- CloudWatch LogGroups (explicit 14-day retention) ---
+  TelemetryIngestLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-telemetry-ingest'
+      RetentionInDays: 14
+
+  ScenarioControllerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-scenario-controller'
+      RetentionInDays: 14
+
+  FogAggregatorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-fog-aggregator'
+      RetentionInDays: 14
+
+  AlertEngineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-alert-engine'
+      RetentionInDays: 14
+
+  DecaySweeperLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-decay-sweeper'
+      RetentionInDays: 14
+
+  ReadApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-read-api'
+      RetentionInDays: 14
+
+  FrontendProxyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-frontend-proxy'
+      RetentionInDays: 14
+
+  HttpApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/${AWS::StackName}-http-api'
+      RetentionInDays: 14
+
+  # --- Per-function least-privilege IAM execution roles ---
+  TelemetryIngestRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: least-privilege role for TelemetryIngest Lambda (logs + SendMessage to TelemetryQueue only)
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: TelemetryIngestPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub '${TelemetryIngestLogGroup.Arn}:*'
+              - Sid: PublishToTelemetryQueue
+                Effect: Allow
+                Action: ['sqs:SendMessage']
+                Resource: !GetAtt TelemetryQueue.Arn
+
+  ScenarioControllerRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: least-privilege role for ScenarioController Lambda (logs + SQS send + table clear for /reset)
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: ScenarioControllerPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub '${ScenarioControllerLogGroup.Arn}:*'
+              - Sid: PublishToTelemetryQueue
+                Effect: Allow
+                Action: ['sqs:SendMessage']
+                Resource: !GetAtt TelemetryQueue.Arn
+              - Sid: ResetTables
+                Effect: Allow
+                Action:
+                  - 'dynamodb:Query'
+                  - 'dynamodb:Scan'
+                  - 'dynamodb:BatchWriteItem'
+                  - 'dynamodb:DeleteItem'
+                Resource:
+                  - !GetAtt CellStateTable.Arn
+                  - !GetAtt FogCorridorsTable.Arn
+                  - !GetAtt VehicleStateTable.Arn
+
+  FogAggregatorRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: least-privilege role for FogAggregator Lambda (logs + SQS consume + Cell/Corridor/Vehicle read-write)
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: FogAggregatorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub '${FogAggregatorLogGroup.Arn}:*'
+              - Sid: ConsumeTelemetryQueue
+                Effect: Allow
+                Action: ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes']
+                Resource: !GetAtt TelemetryQueue.Arn
+              - Sid: ReadWriteStateTables
+                Effect: Allow
+                Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Query']
+                Resource:
+                  - !GetAtt CellStateTable.Arn
+                  - !GetAtt FogCorridorsTable.Arn
+                  - !GetAtt VehicleStateTable.Arn
+
+  AlertEngineRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: least-privilege role for AlertEngine Lambda (logs + Corridor stream + Vehicle GSI1/dedup/log + SNS publish + failure DLQ)
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: AlertEnginePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub '${AlertEngineLogGroup.Arn}:*'
+              - Sid: ReadCorridorStream
+                Effect: Allow
+                Action: ['dynamodb:DescribeStream', 'dynamodb:GetRecords', 'dynamodb:GetShardIterator']
+                Resource: !GetAtt FogCorridorsTable.StreamArn
+              - Sid: ListDynamoStreams
+                Effect: Allow
+                Action: ['dynamodb:ListStreams']
+                Resource: '*'
+              - Sid: QueryVehiclesAndLogAlerts
+                Effect: Allow
+                Action: ['dynamodb:Query', 'dynamodb:PutItem']
+                Resource:
+                  - !GetAtt VehicleStateTable.Arn
+                  - !Sub '${VehicleStateTable.Arn}/index/GSI1'
+              - Sid: PublishFogAlerts
+                Effect: Allow
+                Action: ['sns:Publish']
+                Resource: !Ref FogAlertsTopic
+              - Sid: FailureDestinationQueue
+                Effect: Allow
+                Action: ['sqs:SendMessage']
+                Resource: !GetAtt LambdaFailureQueue.Arn
+
+  DecaySweeperRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: least-privilege role for DecaySweeper Lambda (logs + Cell/Corridor decay updates + failure DLQ)
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: DecaySweeperPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub '${DecaySweeperLogGroup.Arn}:*'
+              - Sid: DecayCellsAndCorridors
+                Effect: Allow
+                Action: ['dynamodb:Query', 'dynamodb:PutItem']
+                Resource:
+                  - !GetAtt CellStateTable.Arn
+                  - !GetAtt FogCorridorsTable.Arn
+              - Sid: FailureDLQ
+                Effect: Allow
+                Action: ['sqs:SendMessage']
+                Resource: !GetAtt LambdaFailureQueue.Arn
+
+  ReadApiRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: read-only DynamoDB Query role for dashboard GET API
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: ReadApiPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub '${ReadApiLogGroup.Arn}:*'
+              - Sid: QueryReadTables
+                Effect: Allow
+                Action: ['dynamodb:Query']
+                Resource:
+                  - !GetAtt CellStateTable.Arn
+                  - !GetAtt FogCorridorsTable.Arn
+                  - !GetAtt VehicleStateTable.Arn
+                  - !Sub '${VehicleStateTable.Arn}/index/GSI1'
+
+  FrontendProxyRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: read-only S3 GetObject role for serving private SPA assets over HTTP API
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: FrontendProxyPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub '${FrontendProxyLogGroup.Arn}:*'
+              - Sid: ReadFrontendAssets
+                Effect: Allow
+                Action: ['s3:GetObject']
+                Resource: !Sub '${FrontendBucket.Arn}/*'
+
+  DecaySchedulerRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: EventBridge Scheduler execution role to invoke DecaySweeper every minute with confused-deputy guards
+        must:
+          - keep aws:SourceAccount and aws:SourceArn in AssumeRolePolicyDocument
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default'
+      Policies:
+        - PolicyName: InvokeDecaySweeperPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['lambda:InvokeFunction']
+                Resource: !GetAtt DecaySweeperFunction.Arn
+              - Effect: Allow
+                Action: ['sqs:SendMessage']
+                Resource: !GetAtt LambdaFailureQueue.Arn
+
+  # --- Lambda Event Functions (arm64 Python 3.12) ---
+  TelemetryIngestFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: validates ping batches (1..500) and enqueues to SQS TelemetryQueue
+    Properties:
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handlers.telemetry_ingest.lambda_handler
+      Role: !GetAtt TelemetryIngestRole.Arn
+      MemorySize: 256
+      Timeout: 15
+      LoggingConfig:
+        LogGroup: !Ref TelemetryIngestLogGroup
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          INGESTION_TRANSPORT: SQS
+          STORE_BACKEND: DYNAMODB
+          TELEMETRY_QUEUE_URL: !Ref TelemetryQueue
+          CLOUDWATCH_NAMESPACE: FogWatch/NH44
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+
+  ScenarioControllerFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: executes demo scenarios via SQS or resets all three DynamoDB state tables
+    Properties:
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handlers.scenario_controller.lambda_handler
+      Role: !GetAtt ScenarioControllerRole.Arn
+      MemorySize: 512
+      Timeout: 30
+      LoggingConfig:
+        LogGroup: !Ref ScenarioControllerLogGroup
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          INGESTION_TRANSPORT: SQS
+          STORE_BACKEND: DYNAMODB
+          TELEMETRY_QUEUE_URL: !Ref TelemetryQueue
+          CELL_STATE_TABLE: !Ref CellStateTable
+          FOG_CORRIDORS_TABLE: !Ref FogCorridorsTable
+          VEHICLE_STATE_TABLE: !Ref VehicleStateTable
+          CLOUDWATCH_NAMESPACE: FogWatch/NH44
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+
+  FogAggregatorFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: snaps GPS pings to NH-44 cells, runs 4-signal fog scoring, and merges corridors with hysteresis
+        must:
+          - Timeout (30s) <= TelemetryQueue VisibilityTimeout / 6
+    Properties:
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handlers.fog_aggregator.lambda_handler
+      Role: !GetAtt FogAggregatorRole.Arn
+      MemorySize: 512
+      Timeout: 30
+      LoggingConfig:
+        LogGroup: !Ref FogAggregatorLogGroup
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          INGESTION_TRANSPORT: SQS
+          STORE_BACKEND: DYNAMODB
+          CELL_STATE_TABLE: !Ref CellStateTable
+          FOG_CORRIDORS_TABLE: !Ref FogCorridorsTable
+          VEHICLE_STATE_TABLE: !Ref VehicleStateTable
+          CLOUDWATCH_NAMESPACE: FogWatch/NH44
+
+  AlertEngineFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: reacts to CONFIRMED_FOG DynamoDB Stream events, filters moving vehicles 2-12 min upstream, deduplicates, and publishes bilingual SNS alerts
+    Properties:
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handlers.alert_engine.lambda_handler
+      Role: !GetAtt AlertEngineRole.Arn
+      MemorySize: 256
+      Timeout: 30
+      LoggingConfig:
+        LogGroup: !Ref AlertEngineLogGroup
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          INGESTION_TRANSPORT: SQS
+          STORE_BACKEND: DYNAMODB
+          VEHICLE_STATE_TABLE: !Ref VehicleStateTable
+          FOG_ALERTS_TOPIC_ARN: !Ref FogAlertsTopic
+          CLOUDWATCH_NAMESPACE: FogWatch/NH44
+
+  DecaySweeperFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: 1-minute scheduled decay of stale cells (>90s without pings) and corridor clearance re-evaluation
+    Properties:
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handlers.decay_sweeper.lambda_handler
+      Role: !GetAtt DecaySweeperRole.Arn
+      MemorySize: 256
+      Timeout: 30
+      DeadLetterConfig:
+        TargetArn: !GetAtt LambdaFailureQueue.Arn
+      LoggingConfig:
+        LogGroup: !Ref DecaySweeperLogGroup
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          INGESTION_TRANSPORT: SQS
+          STORE_BACKEND: DYNAMODB
+          CELL_STATE_TABLE: !Ref CellStateTable
+          FOG_CORRIDORS_TABLE: !Ref FogCorridorsTable
+          CLOUDWATCH_NAMESPACE: FogWatch/NH44
+
+  ReadApiFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: serves read-only GET endpoints for the command center dashboard
+    Properties:
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handlers.read_api.lambda_handler
+      Role: !GetAtt ReadApiRole.Arn
+      MemorySize: 256
+      Timeout: 15
+      LoggingConfig:
+        LogGroup: !Ref ReadApiLogGroup
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          INGESTION_TRANSPORT: SQS
+          STORE_BACKEND: DYNAMODB
+          CELL_STATE_TABLE: !Ref CellStateTable
+          FOG_CORRIDORS_TABLE: !Ref FogCorridorsTable
+          VEHICLE_STATE_TABLE: !Ref VehicleStateTable
+          CLOUDWATCH_NAMESPACE: FogWatch/NH44
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+
+  FrontendProxyFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: serves built SPA assets from private S3 over HTTPS when CloudFront is disabled
+    Properties:
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handlers.frontend_proxy.lambda_handler
+      Role: !GetAtt FrontendProxyRole.Arn
+      MemorySize: 256
+      Timeout: 15
+      LoggingConfig:
+        LogGroup: !Ref FrontendProxyLogGroup
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          FRONTEND_BUCKET: !Ref FrontendBucket
+
+  # --- Event Source Mappings & EventBridge Scheduler ---
+  TelemetryQueueMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: polls FIFO TelemetryQueue in batches up to 10; single MessageGroupId NH44 ensures sequential single-writer cell/corridor updates
+    Properties:
+      EventSourceArn: !GetAtt TelemetryQueue.Arn
+      FunctionName: !Ref FogAggregatorFunction
+      BatchSize: 10
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
+  CorridorStreamMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: invokes AlertEngine only for CONFIRMED_FOG INSERT/MODIFY events with partial-batch failure reporting and DLQ
+    Properties:
+      EventSourceArn: !GetAtt FogCorridorsTable.StreamArn
+      FunctionName: !Ref AlertEngineFunction
+      StartingPosition: TRIM_HORIZON
+      BatchSize: 10
+      ParallelizationFactor: 1
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 3
+      MaximumRecordAgeInSeconds: 3600
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt LambdaFailureQueue.Arn
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName":["INSERT","MODIFY"],"dynamodb":{"NewImage":{"status":{"S":["CONFIRMED_FOG"]}}}}'
+
+  DecaySchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${AWS::StackName}-decay-1m'
+      GroupName: default
+      ScheduleExpression: rate(1 minute)
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      State: ENABLED
+      Target:
+        Arn: !GetAtt DecaySweeperFunction.Arn
+        RoleArn: !GetAtt DecaySchedulerRole.Arn
+        DeadLetterConfig:
+          Arn: !GetAtt LambdaFailureQueue.Arn
+
+  # --- API Gateway HTTP API (v2) ---
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: HTTP API chosen over REST API for ~70% lower cost and lower latency with native CORS and $default stage
+    Properties:
+      Name: !Sub '${AWS::StackName}-http-api'
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [Content-Type, X-Request-Id]
+        MaxAge: 600
+
+  HttpApiDefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: '$default'
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      AccessLogSettings:
+        DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","method":"$context.httpMethod","path":"$context.path","status":$context.status,"latencyMs":$context.integrationLatency}'
+
+  ReadApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ReadApiFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  TelemetryIngestIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt TelemetryIngestFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  ScenarioControllerIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ScenarioControllerFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  FrontendProxyIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt FrontendProxyFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  RouteHealth:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /api/v1/health'
+      Target: !Sub 'integrations/${ReadApiIntegration}'
+
+  RouteCorridors:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /api/v1/corridors'
+      Target: !Sub 'integrations/${ReadApiIntegration}'
+
+  RouteCells:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /api/v1/cells'
+      Target: !Sub 'integrations/${ReadApiIntegration}'
+
+  RouteVehicles:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /api/v1/vehicles'
+      Target: !Sub 'integrations/${ReadApiIntegration}'
+
+  RouteAlerts:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /api/v1/alerts'
+      Target: !Sub 'integrations/${ReadApiIntegration}'
+
+  RouteSummary:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /api/v1/metrics/summary'
+      Target: !Sub 'integrations/${ReadApiIntegration}'
+
+  RouteTelemetryBatch:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'POST /api/v1/telemetry/batch'
+      Target: !Sub 'integrations/${TelemetryIngestIntegration}'
+
+  RouteScenarioRun:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'POST /api/v1/scenarios/run'
+      Target: !Sub 'integrations/${ScenarioControllerIntegration}'
+
+  RouteScenarioReset:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'POST /api/v1/scenarios/reset'
+      Target: !Sub 'integrations/${ScenarioControllerIntegration}'
+
+  RouteFrontendRoot:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /'
+      Target: !Sub 'integrations/${FrontendProxyIntegration}'
+
+  RouteFrontendProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /{proxy+}'
+      Target: !Sub 'integrations/${FrontendProxyIntegration}'
+
+  ReadApiInvokePerm:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ReadApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*'
+
+  TelemetryIngestInvokePerm:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref TelemetryIngestFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*'
+
+  ScenarioControllerInvokePerm:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ScenarioControllerFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*'
+
+  FrontendProxyInvokePerm:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref FrontendProxyFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*'
+
+  # --- Frontend static hosting (private S3 bucket + optional CloudFront OAC) ---
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: private S3 origin for Vite SPA assets served via HTTP API proxy or CloudFront OAC
+        must:
+          - PublicAccessBlockConfiguration all true; AES256 encryption enabled
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  FrontendOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: UseCloudFront
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-frontend-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: UseCloudFront
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: HTTPS CDN fronting private FrontendBucket via OAC with SPA fallback
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_200
+        HttpVersion: http2
+        Origins:
+          - Id: S3FrontendOrigin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+            OriginAccessControlId: !Ref FrontendOAC
+        DefaultCacheBehavior:
+          TargetOriginId: S3FrontendOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: permits CloudFront OAC reads when enabled while denying non-HTTPS requests
+        must:
+          - deny insecure transport on FrontendBucket
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - !If
+            - UseCloudFront
+            - Sid: AllowCloudFrontOACRead
+              Effect: Allow
+              Principal:
+                Service: cloudfront.amazonaws.com
+              Action: 's3:GetObject'
+              Resource: !Sub '${FrontendBucket.Arn}/*'
+              Condition:
+                StringEquals:
+                  'AWS:SourceArn': !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}'
+            - !Ref AWS::NoValue
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt FrontendBucket.Arn
+              - !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base HTTPS URL of the FogWatch NH-44 HTTP API.
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  FrontendUrl:
+    Description: HTTPS URL of the FogWatch NH-44 Command Center.
+    Value: !If
+      - UseCloudFront
+      - !Sub 'https://${FrontendDistribution.DomainName}'
+      - !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  FrontendBucketName:
+    Description: S3 bucket name hosting built frontend assets.
+    Value: !Ref FrontendBucket
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID (when EnableCloudFront=true).
+    Value: !If [UseCloudFront, !Ref FrontendDistribution, '']
+  FogAlertsTopicArn:
+    Description: SNS topic ARN where bilingual fog alerts are published.
+    Value: !Ref FogAlertsTopic
+  TelemetryQueueUrl:
+    Description: SQS queue URL receiving telemetry ping batches.
+    Value: !Ref TelemetryQueue
