@@ -1,0 +1,4 @@
+{"Records": [
+ {"messageId": "11111111-aaaa-4bbb-8ccc-000000000001", "eventSource": "aws:sqs", "body": "[{\"vehicle_id\": \"TRK-HR38-1101\", \"lat\": 29.5945, \"lon\": 76.9898, \"heading_deg\": 0.0, \"speed_kmh\": 85.0, \"ts_ms\": 1797600000000}]"},
+ {"messageId": "11111111-aaaa-4bbb-8ccc-000000000002", "eventSource": "aws:sqs", "body": "{not-json"}
+]}

@@ -1,0 +1,2 @@
+{"Records": [{"eventSource": "aws:kinesis", "kinesis": {"sequenceNumber": "49590338271490256608559692538361571095921575989136588898",
+  "data": "eyJ2ZWhpY2xlX2lkIjogIkNBUi0xIiwgImxhdCI6IDI5LjU5NDUsICJsb24iOiA3Ni45ODk4LCAiaGVhZGluZ19kZWciOiAwLjAsICJzcGVlZF9rbWgiOiA4NS4wLCAidHNfbXMiOiAxNzk3NjAwMDAwMDAwfQ=="}}]}

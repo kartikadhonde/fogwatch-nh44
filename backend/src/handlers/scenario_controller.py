@@ -8,21 +8,27 @@ from common.store import get_table
 from core.simulator import SCENARIOS, build_scenario
 
 
-def reset_all() -> None:
+def reset_all() -> dict:
+    """Key-addressed reset (no Scan): every partition is derived from known keys."""
+    cells, corrs, vt = get_table("cells"), get_table("corridors"), get_table("vehicles")
+    n = {"cells": 0, "corridors": 0, "dedup": 0, "vehicles": 0, "alerts": 0}
     for d in ("NB", "SB"):
-        get_table("cells").delete_partition(f"NH44#{d}")
-        get_table("corridors").delete_partition(f"NH44#{d}")
-    vt = get_table("vehicles")
-    for pk in {k[0] for k in list(vt.items)}:
-        vt.delete_partition(pk)
-    get_table("corridors").drain_stream()
+        for c in corrs.query(f"NH44#{d}"):
+            n["dedup"] += vt.delete_partition(f"DEDUP#{c['corridor_id']}")
+        n["corridors"] += corrs.delete_partition(f"NH44#{d}")
+        n["cells"] += cells.delete_partition(f"NH44#{d}")
+        for v in vt.query_gsi1(f"DIR#NH44#{d}", -1.0, 1000.0):
+            vt.delete_item(v["pk"], v["sk"])
+            n["vehicles"] += 1
+    n["alerts"] = vt.delete_partition("ALERT_LOG#NH44")
+    corrs.drain_stream()
+    return n
 
 
 def lambda_handler(event, context):
     path = event.get("rawPath", "")
     if path.endswith("/reset"):
-        reset_all()
-        return ok_response({"reset": True}, event=event)
+        return ok_response({"reset": True, "deleted": reset_all()}, event=event)
     try:
         body = parse_json_body(event)
     except ValueError as exc:

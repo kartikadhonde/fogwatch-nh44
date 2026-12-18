@@ -1,14 +1,19 @@
 """FogCorridors stream (CONFIRMED_FOG) -> upstream ETA cone -> idempotent bilingual alerts."""
 from __future__ import annotations
 
+import logging
 import uuid
 
 from common import stream_adapter
+from common.aws_clients import get_sns_client
 from common.clock import now_ms
+from common.config import get_settings
 from common.http_envelope import from_dynamodb
 from common.metrics import emit_metric
 from common.store import OUTBOX, ConditionalCheckFailedException, get_table
 from core.eta_filter import eta_to_fog, upstream_range
+
+log = logging.getLogger("fogwatch.alert_engine")
 
 DIR_EN = {"NB": "northbound (towards Kurukshetra)", "SB": "southbound (towards Panipat)"}
 DIR_HI = {"NB": "उत्तर दिशा (कुरुक्षेत्र की ओर)", "SB": "दक्षिण दिशा (पानीपत की ओर)"}
@@ -29,10 +34,18 @@ def build_messages(c: dict, dist: float, eta: float) -> tuple[str, str]:
 
 
 def publish(alert: dict) -> str:
-    """Local stand-in for sns.publish; returns a message id."""
+    """Publish to SNS (AWS modes) or the local outbox. Returns the message id."""
+    subject = f"FogWatch NH-44 {alert['severity']} fog alert"
+    message = f"{alert['message_en']}\n\n{alert['message_hi']}"
+    s = get_settings()
+    if s.ingestion_transport != "LOCAL" and s.fog_alerts_topic_arn:
+        res = get_sns_client().publish(
+            TopicArn=s.fog_alerts_topic_arn, Subject=subject, Message=message,
+            MessageAttributes={"corridor_id": {"DataType": "String", "StringValue": alert["corridor_id"]},
+                               "vehicle_id": {"DataType": "String", "StringValue": alert["vehicle_id"]}})
+        return res["MessageId"]
     mid = f"local-{uuid.uuid4()}"
-    OUTBOX.append({"MessageId": mid, "Subject": f"FogWatch NH-44 {alert['severity']} fog alert",
-                   "Message": f"{alert['message_en']}\n{alert['message_hi']}"})
+    OUTBOX.append({"MessageId": mid, "Subject": subject, "Message": message})
     return mid
 
 
@@ -80,7 +93,9 @@ def lambda_handler(event, context):
         try:
             if not stream_adapter.corridor_stream_filter(rec):
                 continue
-            process_corridor(from_dynamodb(rec["dynamodb"]["NewImage"]), now)
+            image = stream_adapter.deserialize_image(rec["dynamodb"]["NewImage"])
+            process_corridor(from_dynamodb(image), now)
         except Exception:
+            log.exception("alert processing failed")
             failed.append(rec["dynamodb"]["SequenceNumber"])
     return stream_adapter.build_batch_failure_response(failed)

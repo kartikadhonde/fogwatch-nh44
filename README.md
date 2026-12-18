@@ -3,15 +3,19 @@
 Real-time winter fog corridor detection and upstream driver alerting for a 60 km stretch of NH-44
 (Panipat North / Babarpur → Pipli Chowk / Kurukshetra).
 
-**Current state: local build, no AWS.** The six Lambda handlers run unchanged behind a small stdlib HTTP
-server, against an in-memory stand-in for the three DynamoDB tables (`backend/src/common/store.py`).
-The SQS/Kinesis transport, real DynamoDB, SNS, CloudWatch, SAM template and Amplify hosting come in a later phase.
+Two modes, same handlers:
+
+- **AWS** (`backend/template.yaml`, SAM): API Gateway HTTP API, six Python 3.12 Lambdas, SQS FIFO (Free plan)
+  or Kinesis (Paid plan), three on-demand DynamoDB tables, DynamoDB Streams, SNS, EventBridge Scheduler,
+  CloudWatch metrics; frontend on Amplify. See **[DEPLOY.md](DEPLOY.md)**.
+- **Local** (`INGESTION_TRANSPORT=LOCAL`): a stdlib HTTP server runs the same handlers against an
+  in-memory stand-in for the tables. No AWS account needed.
 
 ## Run locally
 
 ```bash
 # backend (Python 3.12, stdlib only at runtime)
-python3.12 -m venv .venv && .venv/bin/pip install pytest ruff
+python3.12 -m venv .venv && .venv/bin/pip install -r backend/requirements-dev.txt
 .venv/bin/python backend/src/local_server.py          # http://127.0.0.1:3000
 
 # frontend (Node >= 20.19)
@@ -21,7 +25,7 @@ cd frontend && npm install && npm run dev            # http://localhost:5173
 ## Checks
 
 ```bash
-.venv/bin/pytest backend -q            # unit + local end-to-end pipeline tests
+.venv/bin/pytest backend -q            # unit, local pipeline, moto (SQS + Kinesis) pipeline tests
 .venv/bin/ruff check backend
 cd frontend && npx tsc --noEmit && npx vitest --run && npm run build
 ```

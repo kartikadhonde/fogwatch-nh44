@@ -1,4 +1,4 @@
-"""In-memory stand-in for the three DynamoDB tables (local mode, no AWS).
+"""Table access: in-memory stand-in (INGESTION_TRANSPORT=LOCAL) or real DynamoDB (SQS/KINESIS).
 
 Mirrors the key schema of the SAM tables: CellState (corridor_dir, km_index),
 FogCorridors (corridor_dir, corridor_id) with a NEW_AND_OLD_IMAGES stream, and
@@ -17,8 +17,9 @@ from common.http_envelope import from_dynamodb, to_dynamodb
 LOCK = threading.RLock()
 
 
-class ConditionalCheckFailedException(Exception):
-    pass
+from common.dynamo_store import ConditionalCheckFailedException, DynamoTable  # noqa: E402
+
+__all__ = ["ConditionalCheckFailedException", "DynamoTable", "LocalTable", "get_table", "reset_store"]
 
 
 class LocalTable:
@@ -67,6 +68,10 @@ class LocalTable:
         rows.sort(key=lambda r: r["gsi1_sk"])
         return [from_dynamodb(copy.deepcopy(r)) for r in rows]
 
+    def delete_item(self, pk, sk) -> None:
+        with LOCK:
+            self.items.pop((pk, sk), None)
+
     def delete_partition(self, pk) -> int:
         with LOCK:
             keys = [k for k in self.items if k[0] == pk]
@@ -91,6 +96,8 @@ def get_table(kind: str) -> LocalTable:
         "corridors": (s.fog_corridors_table, "corridor_dir", "corridor_id", True),
         "vehicles": (s.vehicle_state_table, "pk", "sk", False),
     }[kind]
+    if s.ingestion_transport != "LOCAL":
+        return DynamoTable(spec[0], spec[1], spec[2])
     if spec[0] not in _TABLES:
         _TABLES[spec[0]] = LocalTable(spec[0], spec[1], spec[2], spec[3])
     return _TABLES[spec[0]]

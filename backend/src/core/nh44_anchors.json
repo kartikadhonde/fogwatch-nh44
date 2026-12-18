@@ -1,0 +1,18 @@
+{
+  "corridor": "NH44",
+  "description": "NH-44 (Grand Trunk Road), Panipat North (Babarpur) to Pipli Chowk (Kurukshetra). NB chainage increases northwards.",
+  "total_km_expected": 60.723,
+  "cell_count": 60,
+  "snap_tolerance_m": 150,
+  "anchors": [
+    {"name": "Panipat North (Babarpur)", "lat": 29.45, "lon": 76.968},
+    {"name": "Samalkha Bypass", "lat": 29.51923, "lon": 76.9769},
+    {"name": "Bastara Toll Plaza approach", "lat": 29.58549, "lon": 76.98976},
+    {"name": "Karnal", "lat": 29.68735, "lon": 76.98877},
+    {"name": "Karna Lake", "lat": 29.76647, "lon": 76.96998},
+    {"name": "Taraori / Nilokheri", "lat": 29.86536, "lon": 76.92053},
+    {"name": "Pipli Chowk (Kurukshetra)", "lat": 29.9791, "lon": 76.88097}
+  ],
+  "toll_cells": {"15": 20.0},
+  "default_baseline_kmh": 90.0
+}
