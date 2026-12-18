@@ -58,8 +58,8 @@ def _sqs_event(pings: list[dict]) -> dict:
 
 
 def deliver_corridor_stream() -> dict:
-    """LOCAL only: forward pending corridor stream records to the alert engine."""
-    if get_settings().ingestion_transport != "LOCAL":
+    """In-memory store only: forward pending corridor stream records to the alert engine."""
+    if get_settings().store_backend != "LOCAL":
         return {"batchItemFailures": []}
     from common.store import get_table
     from handlers import alert_engine
@@ -82,6 +82,8 @@ def _publish_local(pings: list[dict]) -> dict:
 def _publish_sqs(pings: list[dict]) -> dict:
     from common.aws_clients import get_sqs_client
     url = get_settings().telemetry_queue_url
+    if not url:
+        raise ValueError("TELEMETRY_QUEUE_URL must be configured when INGESTION_TRANSPORT=SQS")
     sqs = get_sqs_client()
     bodies = [json.dumps(pings[i:i + PINGS_PER_MESSAGE]) for i in range(0, len(pings), PINGS_PER_MESSAGE)]
     calls = 0

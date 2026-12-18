@@ -10,8 +10,8 @@ class ConditionalCheckFailedException(Exception):
 
 
 class DynamoTable:
-    def __init__(self, name: str, pk: str, sk: str):
-        self.name, self.pk, self.sk = name, pk, sk
+    def __init__(self, name: str, pk: str, sk: str, gsi1_name: str = "GSI1"):
+        self.name, self.pk, self.sk, self.gsi1_name = name, pk, sk, gsi1_name
 
     @property
     def _t(self):
@@ -49,7 +49,7 @@ class DynamoTable:
     def query_gsi1(self, gsi_pk, lo: float, hi: float) -> list[dict]:
         from boto3.dynamodb.conditions import Key
         cond = Key("gsi1_pk").eq(gsi_pk) & Key("gsi1_sk").between(*to_dynamodb([float(lo), float(hi)]))
-        return self._paged(IndexName="GSI1", KeyConditionExpression=cond)
+        return self._paged(IndexName=self.gsi1_name, KeyConditionExpression=cond)
 
     def delete_item(self, pk, sk) -> None:
         self._t.delete_item(Key={self.pk: pk, self.sk: sk})

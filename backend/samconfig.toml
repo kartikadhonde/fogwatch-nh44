@@ -1,7 +1,7 @@
 version = 0.1
 
 [default.global.parameters]
-stack_name = "fogwatch-nh44"
+stack_name = "fogwatch-nh44-sam"  # never reuse "fogwatch-nh44": that is the live infra/deploy.py stack
 
 [default.build.parameters]
 cached = true

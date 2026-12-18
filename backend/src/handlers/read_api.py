@@ -64,7 +64,8 @@ def get_summary(q):
 
 def get_health(q):
     s = get_settings()
-    return {"status": "ok", "region": s.aws_region, "transport": s.ingestion_transport, "store": "in-memory"}
+    store_name = "dynamodb" if s.store_backend == "DYNAMODB" else "in-memory"
+    return {"status": "ok", "region": s.aws_region, "transport": s.ingestion_transport, "store": store_name}
 
 
 ROUTES = {

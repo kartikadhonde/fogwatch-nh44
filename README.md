@@ -5,9 +5,10 @@ Real-time winter fog corridor detection and upstream driver alerting for a 60 km
 
 Two modes, same handlers:
 
-- **AWS** (`backend/template.yaml`, SAM): API Gateway HTTP API, six Python 3.12 Lambdas, SQS FIFO (Free plan)
-  or Kinesis (Paid plan), three on-demand DynamoDB tables, DynamoDB Streams, SNS, EventBridge Scheduler,
-  CloudWatch metrics; frontend on Amplify. See **[DEPLOY.md](DEPLOY.md)**.
+- **AWS** (`infra/template.yaml`, deployed by `infra/deploy.py`): API Gateway HTTP API, seven Python 3.12
+  arm64 Lambdas, SQS FIFO, three on-demand DynamoDB tables, DynamoDB Streams, SNS, EventBridge Scheduler,
+  CloudWatch EMF metrics; the React app is served from private S3 by a proxy Lambda on the same URL.
+  See **[DEPLOY.md](DEPLOY.md)**. `backend/template.yaml` is an alternative SAM version (adds Kinesis, Amplify).
 - **Local** (`INGESTION_TRANSPORT=LOCAL`): a stdlib HTTP server runs the same handlers against an
   in-memory stand-in for the tables. No AWS account needed.
 
@@ -45,3 +46,4 @@ Scenarios: `NORMAL_FLOW`, `BASTARA_TOLL_NORMAL`, `SINGLE_LANE_CRASH`, `DEAD_STOP
 ## AI tools used
 
 - Claude Code (Anthropic, Claude Opus 5.5): code generation, tests and debugging.
+- Google Antigravity: AWS CloudFormation template, deploy script and AWS adapters (`infra/`).

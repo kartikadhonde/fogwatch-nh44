@@ -1,4 +1,5 @@
-"""Table access: in-memory stand-in (INGESTION_TRANSPORT=LOCAL) or real DynamoDB (SQS/KINESIS).
+"""Table access: in-memory stand-in or real DynamoDB, chosen by STORE_BACKEND
+(defaults to LOCAL when INGESTION_TRANSPORT=LOCAL, else DYNAMODB).
 
 Mirrors the key schema of the SAM tables: CellState (corridor_dir, km_index),
 FogCorridors (corridor_dir, corridor_id) with a NEW_AND_OLD_IMAGES stream, and
@@ -96,8 +97,8 @@ def get_table(kind: str) -> LocalTable:
         "corridors": (s.fog_corridors_table, "corridor_dir", "corridor_id", True),
         "vehicles": (s.vehicle_state_table, "pk", "sk", False),
     }[kind]
-    if s.ingestion_transport != "LOCAL":
-        return DynamoTable(spec[0], spec[1], spec[2])
+    if s.store_backend == "DYNAMODB":
+        return DynamoTable(spec[0], spec[1], spec[2], s.vehicle_gsi1_name)
     if spec[0] not in _TABLES:
         _TABLES[spec[0]] = LocalTable(spec[0], spec[1], spec[2], spec[3])
     return _TABLES[spec[0]]

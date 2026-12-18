@@ -34,6 +34,46 @@ def from_dynamodb(obj):
     return obj
 
 
+_DDB_WIRE_TYPES = frozenset({"S", "N", "B", "BOOL", "NULL", "M", "L", "SS", "NS", "BS"})
+
+
+def _is_ddb_wire_av(val) -> bool:
+    return isinstance(val, dict) and len(val) == 1 and next(iter(val)) in _DDB_WIRE_TYPES
+
+
+def _decode_ddb_av(val):
+    tag, inner = next(iter(val.items()))
+    if tag == "S":
+        return inner
+    if tag == "N":
+        dec = Decimal(inner)
+        return int(dec) if dec == dec.to_integral_value() else float(dec)
+    if tag in ("BOOL", "B"):
+        return inner
+    if tag == "NULL":
+        return None
+    if tag == "M":
+        return {k: _decode_ddb_av(v) for k, v in inner.items()}
+    if tag == "L":
+        return [_decode_ddb_av(v) for v in inner]
+    if tag == "SS":
+        return set(inner)
+    if tag == "NS":
+        return {Decimal(x) for x in inner}
+    if tag == "BS":
+        return set(inner)
+    return inner
+
+
+def from_dynamodb_stream_image(img: dict | None) -> dict:
+    """Decode either a DynamoDB Streams AttributeValue image or a LocalTable dict."""
+    if not img:
+        return {}
+    if all(_is_ddb_wire_av(v) for v in img.values()):
+        return {k: _decode_ddb_av(v) for k, v in img.items()}
+    return from_dynamodb(img)
+
+
 def _headers() -> dict:
     return {
         "Access-Control-Allow-Origin": get_settings().allowed_origin,
