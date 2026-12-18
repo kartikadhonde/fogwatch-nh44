@@ -52,7 +52,8 @@ def build_lambda_zip(out_zip: Path) -> str:
         if "__pycache__" in path.parts or path.suffix == ".pyc" or path.name == "local_server.py":
             continue
         entries.append((path, path.relative_to(BACKEND_SRC).as_posix()))
-    entries.append((ANCHORS_PATH, "core/nh44_anchors.json"))
+    if not any(arc == "core/nh44_anchors.json" for _, arc in entries):
+        entries.append((ANCHORS_PATH, "core/nh44_anchors.json"))
 
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for src, arcname in entries:
