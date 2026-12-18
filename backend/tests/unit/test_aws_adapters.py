@@ -1,11 +1,12 @@
-"""Unit tests for AWS adapters (DynamoDB, SQS, SNS, DynamoDB Streams wire format, EMF)."""
+"""Unit tests for AWS adapters (DynamoDB, SQS, SNS, DynamoDB Streams wire format, EMF, SPA proxy)."""
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 
 import pytest
 
-from common import aws_clients, config, metrics, stream_adapter
+from common import config, dynamo_store, metrics, store, stream_adapter
 from common.http_envelope import from_dynamodb_stream_image
 from handlers import alert_engine, frontend_proxy, read_api
 
@@ -47,19 +48,74 @@ def test_sqs_publish_batches_and_requires_url(monkeypatch):
             return {"Successful": [{"Id": e["Id"]} for e in Entries], "Failed": []}
 
     monkeypatch.setenv("TELEMETRY_QUEUE_URL", "https://sqs.ap-south-1.amazonaws.com/123/q.fifo")
-    monkeypatch.setattr(aws_clients, "get_sqs_client", lambda: FakeSQS())
+    monkeypatch.setattr("common.aws_clients.get_sqs_client", lambda: FakeSQS())
 
-    res = stream_adapter.publish_pings([{"vehicle_id": f"V{i}"} for i in range(260)])
-    assert res["published"] == 260 and res["failed"] == 0
-    per_msg = stream_adapter.PINGS_PER_MESSAGE
-    assert len(sent_batches) == 1 and len(sent_batches[0][1]) == -(-260 // per_msg)
+    res = stream_adapter.publish_pings([{"vehicle_id": f"V{i}"} for i in range(60)])
+    assert res["published"] == 60 and res["failed"] == 0 and res["messages"] == 2
+    assert len(sent_batches) == 1 and len(sent_batches[0][1]) == 2
     assert sent_batches[0][1][0]["MessageGroupId"] == "NH44"
     assert sent_batches[0][1][0]["MessageDeduplicationId"]
 
     good, bad = stream_adapter.extract_pings({
         "Records": [{"eventSource": "aws:sqs", "messageId": "m1", "body": sent_batches[0][1][0]["MessageBody"]}]
     })
-    assert len(good) == per_msg and bad == []
+    assert len(good) == 50 and bad == []
+
+
+def test_dynamo_table_adapter(monkeypatch):
+    stored: dict[tuple, dict] = {}
+
+    class CondErr(Exception):
+        pass
+
+    class FakeBatch:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def delete_item(self, Key):
+            stored.pop((Key["pk"], Key["sk"]), None)
+
+    class FakeClient:
+        class exceptions:
+            ConditionalCheckFailedException = CondErr
+
+    class FakeTable:
+        meta = type("M", (), {"client": FakeClient()})()
+
+        def put_item(self, Item, ConditionExpression=None):
+            k = (Item["pk"], Item["sk"])
+            if ConditionExpression is not None and k in stored:
+                raise CondErr("exists")
+            stored[k] = Item
+
+        def get_item(self, Key, ConsistentRead=False):
+            it = stored.get((Key["pk"], Key["sk"]))
+            return {"Item": it} if it else {}
+
+        def query(self, **kwargs):
+            return {"Items": list(stored.values())}
+
+        def delete_item(self, Key):
+            stored.pop((Key["pk"], Key["sk"]), None)
+
+        def batch_writer(self):
+            return FakeBatch()
+
+    monkeypatch.setattr(dynamo_store, "get_ddb_table", lambda name: FakeTable())
+    tbl = store.DynamoTable("veh-test", "pk", "sk")
+
+    tbl.put_item({"pk": "DEDUP#C1", "sk": "VEH#V1", "gsi1_pk": "DIR#NH44#NB", "gsi1_sk": 17.5}, if_not_exists=True)
+    with pytest.raises(store.ConditionalCheckFailedException):
+        tbl.put_item({"pk": "DEDUP#C1", "sk": "VEH#V1"}, if_not_exists=True)
+
+    got = tbl.get_item("DEDUP#C1", "VEH#V1")
+    assert got["gsi1_sk"] == pytest.approx(17.5) and isinstance(stored[("DEDUP#C1", "VEH#V1")]["gsi1_sk"], Decimal)
+    assert tbl.query_gsi1("DIR#NH44#NB", 20.0, 10.0) == []
+    assert len(tbl.query_gsi1("DIR#NH44#NB", 10.0, 20.0)) == 1
+    assert tbl.delete_partition("DEDUP#C1") == 1 and stored == {}
 
 
 def test_sns_publish_emf_and_health(monkeypatch, capsys):
@@ -76,8 +132,6 @@ def test_sns_publish_emf_and_health(monkeypatch, capsys):
 
     monkeypatch.setattr(alert_engine, "get_sns_client", lambda: FakeSNS())
     mid = alert_engine.publish({
-        "corridor_id": "FOG-NB-28-1766187000",
-        "vehicle_id": "TRK-HR38-1101",
         "corridor_dir": "NH44#NB",
         "severity": "DENSE",
         "message_en": "FOG AHEAD",

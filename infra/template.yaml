@@ -382,6 +382,7 @@ Resources:
                 Effect: Allow
                 Action:
                   - 'dynamodb:Query'
+                  - 'dynamodb:Scan'
                   - 'dynamodb:BatchWriteItem'
                   - 'dynamodb:DeleteItem'
                 Resource:

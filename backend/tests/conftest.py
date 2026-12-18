@@ -13,7 +13,7 @@ from common.aws_clients import reset_clients
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     monkeypatch.setenv("INGESTION_TRANSPORT", "LOCAL")
-    monkeypatch.delenv("STORE_BACKEND", raising=False)
+    monkeypatch.setenv("STORE_BACKEND", "LOCAL")
     monkeypatch.setenv("ALLOWED_ORIGIN", "*")
     reset_clients()
     store.reset_store()

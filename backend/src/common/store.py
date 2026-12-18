@@ -1,11 +1,4 @@
-"""Table access: in-memory stand-in or real DynamoDB, chosen by STORE_BACKEND
-(defaults to LOCAL when INGESTION_TRANSPORT=LOCAL, else DYNAMODB).
-
-Mirrors the key schema of the SAM tables: CellState (corridor_dir, km_index),
-FogCorridors (corridor_dir, corridor_id) with a NEW_AND_OLD_IMAGES stream, and
-VehicleState (pk, sk) with GSI1 (gsi1_pk, gsi1_sk). Items are stored DynamoDB-style
-(Decimal numbers) via to_dynamodb, so swapping in boto3 later keeps handler code honest.
-"""
+"""Table access: in-memory stand-in (LOCAL) or real DynamoDB (DYNAMODB / SQS / KINESIS)."""
 from __future__ import annotations
 
 import copy
@@ -13,14 +6,12 @@ import itertools
 import threading
 
 from common.config import get_settings
+from common.dynamo_store import ConditionalCheckFailedException, DynamoTable
 from common.http_envelope import from_dynamodb, to_dynamodb
 
 LOCK = threading.RLock()
 
-
-from common.dynamo_store import ConditionalCheckFailedException, DynamoTable  # noqa: E402
-
-__all__ = ["ConditionalCheckFailedException", "DynamoTable", "LocalTable", "get_table", "reset_store"]
+__all__ = ["ConditionalCheckFailedException", "DynamoTable", "LocalTable", "OUTBOX", "get_table", "reset_store"]
 
 
 class LocalTable:
@@ -80,6 +71,12 @@ class LocalTable:
                 del self.items[k]
         return len(keys)
 
+    def clear_all(self) -> int:
+        with LOCK:
+            count = len(self.items)
+            self.items.clear()
+        return count
+
     def drain_stream(self) -> list[dict]:
         with LOCK:
             recs, self.stream_records = self.stream_records, []
@@ -90,15 +87,15 @@ _TABLES: dict[str, LocalTable] = {}
 OUTBOX: list[dict] = []  # local stand-in for SNS publishes
 
 
-def get_table(kind: str) -> LocalTable:
+def get_table(kind: str) -> LocalTable | DynamoTable:
     s = get_settings()
     spec = {
         "cells": (s.cell_state_table, "corridor_dir", "km_index", False),
         "corridors": (s.fog_corridors_table, "corridor_dir", "corridor_id", True),
         "vehicles": (s.vehicle_state_table, "pk", "sk", False),
     }[kind]
-    if s.store_backend == "DYNAMODB":
-        return DynamoTable(spec[0], spec[1], spec[2], s.vehicle_gsi1_name)
+    if s.store_backend == "DYNAMODB" or s.ingestion_transport != "LOCAL":
+        return DynamoTable(spec[0], spec[1], spec[2])
     if spec[0] not in _TABLES:
         _TABLES[spec[0]] = LocalTable(spec[0], spec[1], spec[2], spec[3])
     return _TABLES[spec[0]]

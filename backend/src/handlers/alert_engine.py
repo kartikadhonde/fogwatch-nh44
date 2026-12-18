@@ -8,7 +8,6 @@ from common import stream_adapter
 from common.aws_clients import get_sns_client
 from common.clock import now_ms
 from common.config import get_settings
-from common.http_envelope import from_dynamodb
 from common.metrics import emit_metric
 from common.store import OUTBOX, ConditionalCheckFailedException, get_table
 from core.eta_filter import eta_to_fog, upstream_range
@@ -38,11 +37,16 @@ def publish(alert: dict) -> str:
     subject = f"FogWatch NH-44 {alert['severity']} fog alert"
     message = f"{alert['message_en']}\n\n{alert['message_hi']}"
     s = get_settings()
-    if s.ingestion_transport != "LOCAL" and s.fog_alerts_topic_arn:
+    if s.fog_alerts_topic_arn and (s.store_backend == "DYNAMODB" or s.ingestion_transport != "LOCAL"):
         res = get_sns_client().publish(
-            TopicArn=s.fog_alerts_topic_arn, Subject=subject, Message=message,
-            MessageAttributes={"corridor_id": {"DataType": "String", "StringValue": alert["corridor_id"]},
-                               "vehicle_id": {"DataType": "String", "StringValue": alert["vehicle_id"]}})
+            TopicArn=s.fog_alerts_topic_arn,
+            Subject=subject,
+            Message=message,
+            MessageAttributes={
+                "corridor_dir": {"DataType": "String", "StringValue": alert["corridor_dir"]},
+                "severity": {"DataType": "String", "StringValue": alert["severity"]},
+            },
+        )
         return res["MessageId"]
     mid = f"local-{uuid.uuid4()}"
     OUTBOX.append({"MessageId": mid, "Subject": subject, "Message": message})
@@ -93,9 +97,10 @@ def lambda_handler(event, context):
         try:
             if not stream_adapter.corridor_stream_filter(rec):
                 continue
-            image = stream_adapter.deserialize_image(rec["dynamodb"]["NewImage"])
-            process_corridor(from_dynamodb(image), now)
+            process_corridor(stream_adapter.deserialize_image(rec["dynamodb"]["NewImage"]), now)
         except Exception:
             log.exception("alert processing failed")
-            failed.append(rec["dynamodb"]["SequenceNumber"])
+            seq = (rec.get("dynamodb") or {}).get("SequenceNumber")
+            if seq:
+                failed.append(seq)
     return stream_adapter.build_batch_failure_response(failed)

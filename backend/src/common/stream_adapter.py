@@ -1,15 +1,13 @@
 """Transport-agnostic telemetry publish / unpack.
 
-LOCAL : publish_pings() hands an SQS-shaped batch to the fog aggregator in-process, then
-        forwards FogCorridors stream records (filtered like the SAM FilterCriteria) to the
-        alert engine.
-SQS   : FIFO queue, single message group -> the aggregator never runs concurrently, so
-        read-modify-write on CellState cannot lose samples. Each message packs up to
-        PINGS_PER_MESSAGE pings; send_message_batch sends 10 messages per call and retries
-        only the entries reported in Failed.
+LOCAL  : publish_pings() hands an SQS-shaped batch to the fog aggregator in-process, then
+         forwards FogCorridors stream records (filtered like FilterCriteria) to the alert engine.
+SQS    : FIFO queue, single message group -> the aggregator never runs concurrently, so
+         read-modify-write on CellState cannot lose samples. Each message packs up to
+         PINGS_PER_MESSAGE pings; send_message_batch sends 10 messages per call and retries
+         only the entries reported in Failed.
 KINESIS: put_records in chunks of 500, PartitionKey NH44#<vehicle_id>, retrying only the
-        failed records (up to 3 backoff attempts). The stream has one shard so the
-        aggregator is likewise serialized.
+         failed records (up to 3 backoff attempts).
 """
 from __future__ import annotations
 
@@ -19,6 +17,7 @@ import time
 import uuid
 
 from common.config import get_settings
+from common.http_envelope import from_dynamodb_stream_image
 
 SQS_BATCH = 10
 PINGS_PER_MESSAGE = 50
@@ -31,25 +30,15 @@ class PublishError(RuntimeError):
     pass
 
 
-def _image_status(img: dict):
-    st = (img or {}).get("status")
-    return st.get("S") if isinstance(st, dict) else st
+def deserialize_image(img: dict) -> dict:
+    """Decode either a DynamoDB Streams AttributeValue image or a LocalTable dict."""
+    return from_dynamodb_stream_image(img)
 
 
 def corridor_stream_filter(record: dict) -> bool:
-    """Mirror of the SAM FilterCriteria (works on typed DDB images and plain local ones)."""
-    img = (record.get("dynamodb") or {}).get("NewImage") or {}
-    return record.get("eventName") in ("INSERT", "MODIFY") and _image_status(img) == "CONFIRMED_FOG"
-
-
-def deserialize_image(img: dict) -> dict:
-    """DDB Streams images are typed ({"S": ..}); local ones are already plain."""
-    if img and all(isinstance(v, dict) and len(v) == 1 and next(iter(v)) in
-                   ("S", "N", "B", "BOOL", "NULL", "M", "L", "SS", "NS", "BS") for v in img.values()):
-        from boto3.dynamodb.types import TypeDeserializer
-        td = TypeDeserializer()
-        return {k: td.deserialize(v) for k, v in img.items()}
-    return img
+    """Mirror of the FilterCriteria on the FogCorridors stream (typed DDB or plain local)."""
+    img = from_dynamodb_stream_image((record.get("dynamodb") or {}).get("NewImage"))
+    return record.get("eventName") in ("INSERT", "MODIFY") and img.get("status") == "CONFIRMED_FOG"
 
 
 def _sqs_event(pings: list[dict]) -> dict:
@@ -58,8 +47,9 @@ def _sqs_event(pings: list[dict]) -> dict:
 
 
 def deliver_corridor_stream() -> dict:
-    """In-memory store only: forward pending corridor stream records to the alert engine."""
-    if get_settings().store_backend != "LOCAL":
+    """LOCAL only: forward pending corridor stream records to the alert engine."""
+    s = get_settings()
+    if s.store_backend != "LOCAL" or s.ingestion_transport != "LOCAL":
         return {"batchItemFailures": []}
     from common.store import get_table
     from handlers import alert_engine
@@ -85,12 +75,17 @@ def _publish_sqs(pings: list[dict]) -> dict:
     if not url:
         raise ValueError("TELEMETRY_QUEUE_URL must be configured when INGESTION_TRANSPORT=SQS")
     sqs = get_sqs_client()
+    is_fifo = url.endswith(".fifo")
     bodies = [json.dumps(pings[i:i + PINGS_PER_MESSAGE]) for i in range(0, len(pings), PINGS_PER_MESSAGE)]
     calls = 0
     for i in range(0, len(bodies), SQS_BATCH):
-        entries = [{"Id": str(j), "MessageBody": b, "MessageGroupId": MESSAGE_GROUP,
-                    "MessageDeduplicationId": uuid.uuid4().hex}
-                   for j, b in enumerate(bodies[i:i + SQS_BATCH])]
+        entries = []
+        for j, body in enumerate(bodies[i:i + SQS_BATCH]):
+            entry = {"Id": str(j), "MessageBody": body}
+            if is_fifo:
+                entry["MessageGroupId"] = MESSAGE_GROUP
+                entry["MessageDeduplicationId"] = uuid.uuid4().hex
+            entries.append(entry)
         for attempt in range(MAX_ATTEMPTS):
             res = sqs.send_message_batch(QueueUrl=url, Entries=entries)
             calls += 1

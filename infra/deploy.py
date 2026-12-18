@@ -32,7 +32,7 @@ FRONTEND_DIR = ROOT / "frontend"
 def _aws(args: list[str], region: str, check: bool = True) -> subprocess.CompletedProcess:
     aws_bin = shutil.which("aws") or "aws"
     cmd = [aws_bin, *args, "--region", region, "--output", "json"]
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True)
     if check and proc.returncode != 0:
         raise RuntimeError(f"aws {' '.join(args)} failed:\n{proc.stderr.strip() or proc.stdout.strip()}")
     return proc
@@ -52,7 +52,7 @@ def build_lambda_zip(out_zip: Path) -> str:
         if "__pycache__" in path.parts or path.suffix == ".pyc" or path.name == "local_server.py":
             continue
         entries.append((path, path.relative_to(BACKEND_SRC).as_posix()))
-    if not (BACKEND_SRC / "core" / "nh44_anchors.json").exists():  # avoid a duplicate zip entry
+    if not any(arc == "core/nh44_anchors.json" for _, arc in entries):
         entries.append((ANCHORS_PATH, "core/nh44_anchors.json"))
 
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -230,8 +230,7 @@ def build_and_sync_frontend(outputs: dict[str, str], region: str) -> None:
         ctype, _ = mimetypes.guess_type(path.name)
         if path.suffix == ".svg":
             ctype = "image/svg+xml"
-        cache_ctrl = ("no-cache, no-store, must-revalidate" if key == "index.html"
-                      else "public, max-age=31536000, immutable")
+        cache_ctrl = "no-cache, no-store, must-revalidate" if key == "index.html" else "public, max-age=31536000, immutable"
         _aws([
             "s3", "cp", str(path), f"s3://{bucket}/{key}",
             "--content-type", ctype or "application/octet-stream",
