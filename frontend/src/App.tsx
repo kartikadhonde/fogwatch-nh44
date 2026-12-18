@@ -1,0 +1,78 @@
+import { useMemo, useState } from 'react'
+import { api } from './lib/apiClient'
+import { useDashboard } from './lib/useDashboard'
+import type { ScenarioId } from './lib/types'
+import { HealthBadge } from './components/HealthBadge'
+import { KpiCards } from './components/KpiCards'
+import { CorridorMap } from './components/CorridorMap'
+import { ScenarioDeck } from './components/ScenarioDeck'
+import { CellInspectorPanel } from './components/CellInspectorPanel'
+import { AlertFeedPanel } from './components/AlertFeedPanel'
+import { CorridorList } from './components/CorridorList'
+import { CLASS_STYLE } from './lib/style'
+
+export default function App() {
+  const d = useDashboard()
+  const [sel, setSel] = useState<{ dir: string; km: number } | null>(null)
+  const selectedCell = useMemo(
+    () => (sel ? d.cells.find((c) => c.corridor_dir === sel.dir && c.km_index === sel.km) ?? null : null),
+    [sel, d.cells],
+  )
+  const alertedIds = useMemo(() => new Set(d.alerts.map((a) => a.vehicle_id)), [d.alerts])
+
+  const run = async (id: ScenarioId) => {
+    await api.runScenario(id)
+    if (id === 'DENSE_FOG_KARNAL' || id === 'FOG_EXPANSION') setSel({ dir: 'NH44#NB', km: 30 })
+    if (id === 'BASTARA_TOLL_NORMAL') setSel({ dir: 'NH44#NB', km: 15 })
+    if (id === 'SINGLE_LANE_CRASH') setSel({ dir: 'NH44#NB', km: 40 })
+    if (id === 'DEAD_STOP_JAM') setSel({ dir: 'NH44#NB', km: 46 })
+    d.refresh()
+  }
+  const reset = async () => {
+    await api.reset()
+    setSel(null)
+    d.refresh()
+  }
+
+  return (
+    <div className="mx-auto flex min-h-full max-w-[1600px] flex-col gap-4 p-4">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-bold tracking-tight">
+            FogWatch <span className="text-fogred">NH-44</span>
+          </h1>
+          <p className="text-xs text-fog-500">Panipat North (Babarpur) → Pipli Chowk (Kurukshetra) · 60 km · 1-km cells</p>
+        </div>
+        <HealthBadge health={d.health} error={d.error} />
+      </header>
+
+      <KpiCards summary={d.summary} />
+
+      <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[1fr_360px]">
+        <div className="flex min-h-[520px] flex-col gap-2">
+          <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-line">
+            <CorridorMap cells={d.cells} vehicles={d.vehicles} alertedIds={alertedIds} selected={sel}
+              onSelect={(dir, km) => setSel({ dir, km })} />
+          </div>
+          <ul className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-fog-300">
+            {Object.entries(CLASS_STYLE).map(([k, v]) => (
+              <li key={k} className="flex items-center gap-1.5">
+                <span className="inline-block h-1.5 w-4 rounded" style={{ background: v.color }} />{v.label}
+              </li>
+            ))}
+            <li className="text-fog-500">East line = NB, west line = SB · dots outside the lines = vehicles (amber = alerted)</li>
+          </ul>
+        </div>
+        <div className="flex flex-col gap-4">
+          <ScenarioDeck onRun={run} onReset={reset} />
+          <CellInspectorPanel cell={selectedCell} />
+        </div>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <AlertFeedPanel alerts={d.alerts} />
+        <CorridorList corridors={d.corridors} />
+      </div>
+    </div>
+  )
+}

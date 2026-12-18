@@ -1,0 +1,41 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApiError, normalizeBase, request } from '../lib/apiClient'
+
+const ok = (data: unknown) => new Response(JSON.stringify({ ok: true, data, meta: {} }), { status: 200 })
+
+describe('apiClient', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('normalizes trailing slashes', async () => {
+    expect(normalizeBase('https://x.example.com///')).toBe('https://x.example.com')
+    expect(normalizeBase(undefined)).toBe('http://127.0.0.1:3000')
+    const f = vi.spyOn(globalThis, 'fetch').mockResolvedValue(ok({}))
+    await request('/api/v1/health', {}, 'https://x.example.com/')
+    expect(f.mock.calls[0][0]).toBe('https://x.example.com/api/v1/health')
+  })
+
+  it('unwraps {ok:true, data}', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(ok({ status: 'ok' }))
+    await expect(request('/api/v1/health')).resolves.toEqual({ status: 'ok' })
+  })
+
+  it('rejects {ok:false} into ApiError', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: false, error: { code: 'UNKNOWN_SCENARIO', message: 'bad', details: {} } }), { status: 400 }),
+    )
+    const err: ApiError = await request('/api/v1/scenarios/run', { method: 'POST', body: {} }).catch((e: ApiError) => e) as ApiError
+    expect(err).toBeInstanceOf(ApiError)
+    expect(err.code).toBe('UNKNOWN_SCENARIO')
+    expect(err.status).toBe(400)
+  })
+
+  it('aborts cleanly via AbortController', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_u, init) =>
+      new Promise((_r, reject) => init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))),
+    )
+    const ctrl = new AbortController()
+    const p = request('/api/v1/cells', { signal: ctrl.signal })
+    ctrl.abort()
+    await expect(p).rejects.toMatchObject({ name: 'AbortError' })
+  })
+})

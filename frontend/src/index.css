@@ -1,0 +1,27 @@
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-ink: #0b1016;
+  --color-panel: #121a23;
+  --color-line: #233140;
+  --color-fog-100: #e6edf3;
+  --color-fog-300: #9fb0c0;
+  --color-fog-500: #66788a;
+  --color-fogred: #ff5a4e;
+  --color-amber: #f5a524;
+  --color-cyan: #38c6d9;
+  --color-violet: #a78bfa;
+  --color-clear: #3ccf8e;
+}
+
+html, body, #root { height: 100%; }
+body { font-family: var(--font-sans); -webkit-font-smoothing: antialiased; }
+.leaflet-container { background: #0b1016; font-family: var(--font-sans); }
+.veh-icon { background: none; border: none; }
+@keyframes pulse-ring { 0% { opacity: .9 } 50% { opacity: .45 } 100% { opacity: .9 } }
+.fog-pulse { animation: pulse-ring 2.2s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .fog-pulse { animation: none; } }
+.dark-tiles { filter: invert(1) hue-rotate(180deg) brightness(0.75) contrast(0.9) saturate(0.35); }

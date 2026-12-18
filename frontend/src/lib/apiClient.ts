@@ -1,0 +1,52 @@
+import type { Alert, Cell, Corridor, Health, ScenarioId, Summary, Vehicle } from './types'
+
+export class ApiError extends Error {
+  constructor(public code: string, message: string, public status: number, public details: unknown = {}) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+export function normalizeBase(url: string | undefined): string {
+  return (url && url.trim() ? url.trim() : 'http://127.0.0.1:3000').replace(/\/+$/, '')
+}
+
+const BASE = normalizeBase(import.meta.env.VITE_API_BASE_URL)
+
+interface Opts { method?: 'GET' | 'POST'; body?: unknown; signal?: AbortSignal; query?: Record<string, string> }
+
+export async function request<T>(path: string, opts: Opts = {}, base: string = BASE): Promise<T> {
+  const qs = opts.query ? '?' + new URLSearchParams(opts.query).toString() : ''
+  const res = await fetch(`${normalizeBase(base)}${path}${qs}`, {
+    method: opts.method ?? 'GET',
+    headers: opts.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    signal: opts.signal,
+  })
+  let json: { ok?: boolean; data?: T; error?: { code: string; message: string; details?: unknown } }
+  try {
+    json = await res.json()
+  } catch {
+    throw new ApiError('BAD_RESPONSE', `Non-JSON response (${res.status})`, res.status)
+  }
+  if (!json.ok) {
+    const e = json.error ?? { code: 'UNKNOWN', message: `HTTP ${res.status}` }
+    throw new ApiError(e.code, e.message, res.status, e.details)
+  }
+  return json.data as T
+}
+
+export const api = {
+  health: (signal?: AbortSignal) => request<Health>('/api/v1/health', { signal }),
+  corridors: (signal?: AbortSignal) => request<{ corridors: Corridor[] }>('/api/v1/corridors', { signal }),
+  cells: (signal?: AbortSignal) => request<{ cells: Cell[] }>('/api/v1/cells', { signal }),
+  vehicles: (signal?: AbortSignal) => request<{ vehicles: Vehicle[] }>('/api/v1/vehicles', { signal }),
+  alerts: (signal?: AbortSignal) =>
+    request<{ alerts: Alert[] }>('/api/v1/alerts', { signal, query: { limit: '50' } }),
+  summary: (signal?: AbortSignal) => request<Summary>('/api/v1/metrics/summary', { signal }),
+  runScenario: (scenario_id: ScenarioId, signal?: AbortSignal) =>
+    request<{ scenario_id: string; pings_sent: number }>('/api/v1/scenarios/run', {
+      method: 'POST', body: { scenario_id }, signal,
+    }),
+  reset: (signal?: AbortSignal) => request<{ reset: boolean }>('/api/v1/scenarios/reset', { method: 'POST', signal }),
+}

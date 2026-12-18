@@ -1,0 +1,35 @@
+"""Environment-driven settings, read fresh on every call (never cached at import)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Settings:
+    aws_region: str
+    ingestion_transport: str
+    telemetry_queue_url: str
+    telemetry_stream_name: str
+    cell_state_table: str
+    fog_corridors_table: str
+    vehicle_state_table: str
+    fog_alerts_topic_arn: str
+    cloudwatch_namespace: str
+    allowed_origin: str
+
+
+def get_settings() -> Settings:
+    e = os.environ.get
+    return Settings(
+        aws_region=e("AWS_REGION", "ap-south-1"),
+        ingestion_transport=e("INGESTION_TRANSPORT", "LOCAL").upper(),
+        telemetry_queue_url=e("TELEMETRY_QUEUE_URL", ""),
+        telemetry_stream_name=e("TELEMETRY_STREAM_NAME", ""),
+        cell_state_table=e("CELL_STATE_TABLE", "fogwatch-cell-state"),
+        fog_corridors_table=e("FOG_CORRIDORS_TABLE", "fogwatch-corridors"),
+        vehicle_state_table=e("VEHICLE_STATE_TABLE", "fogwatch-vehicle-state"),
+        fog_alerts_topic_arn=e("FOG_ALERTS_TOPIC_ARN", ""),
+        cloudwatch_namespace=e("CLOUDWATCH_NAMESPACE", "FogWatch/NH44"),
+        allowed_origin=e("ALLOWED_ORIGIN", "*"),
+    )

@@ -1,0 +1,20 @@
+{
+  "envelope": {"ok": "boolean", "data": "object|array", "error": {"code": "string", "message": "string", "details": "object"}, "meta": {"timestamp_ms": "int", "request_id": "string", "version": "1.0"}},
+  "endpoints": {
+    "GET /api/v1/health": {"data": {"status": "ok", "region": "string", "transport": "string", "store": "string"}},
+    "GET /api/v1/corridors": {"query": {"direction": "NB|SB (optional)", "status": "CONFIRMED_FOG|CLEARED (optional)"}, "data": {"corridors": "Corridor[]"}},
+    "GET /api/v1/cells": {"query": {"direction": "NB|SB (optional)"}, "data": {"cells": "Cell[]"}},
+    "GET /api/v1/vehicles": {"query": {"direction": "NB|SB (optional)"}, "data": {"vehicles": "Vehicle[]"}},
+    "GET /api/v1/alerts": {"query": {"limit": "int (default 50)"}, "data": {"alerts": "Alert[]"}},
+    "GET /api/v1/metrics/summary": {"data": {"active_corridors": "int", "active_fog_km": "int", "alerts_total": "int", "vehicles_tracked": "int", "cells_reporting": "int", "counters": "object"}},
+    "POST /api/v1/telemetry/batch": {"body": {"pings": "Ping[] (1..500)"}, "data": {"accepted": "int", "rejected": "int", "rejections": "object[]"}},
+    "POST /api/v1/scenarios/run": {"body": {"scenario_id": "NORMAL_FLOW|BASTARA_TOLL_NORMAL|SINGLE_LANE_CRASH|DEAD_STOP_JAM|DENSE_FOG_KARNAL|FOG_EXPANSION|FOG_CLEARANCE"}, "data": {"scenario_id": "string", "pings_sent": "int"}},
+    "POST /api/v1/scenarios/reset": {"data": {"reset": true}}
+  },
+  "types": {
+    "Ping": {"vehicle_id": "string", "lat": "number", "lon": "number", "heading_deg": "number", "speed_kmh": "number", "ts_ms": "int"},
+    "Cell": {"corridor_dir": "NH44#NB|NH44#SB", "km_index": "int", "mean_speed_kmh": "number", "std_speed_kmh": "number", "unique_vehicles": "int", "baseline_speed_kmh": "number", "fog_score": "number", "classification": "CLEAR|TOLL_NORMAL|INCIDENT_ONE_LANE|JAM_STOP_AND_GO|SUSPECT_FOG|CONFIRMED_FOG", "signals": {"s_drop": "number", "s_bidir": "number", "s_crawl": "number", "s_spread": "number"}, "last_ping_ms": "int", "updated_ms": "int"},
+    "Corridor": {"corridor_dir": "string", "corridor_id": "string", "start_km": "int", "end_km": "int", "status": "CONFIRMED_FOG|CLEARED", "severity": "DENSE|MODERATE", "confidence": "number", "avg_speed_kmh": "number", "cell_count": "int", "created_ms": "int", "updated_ms": "int"},
+    "Alert": {"alert_id": "string", "corridor_id": "string", "corridor_dir": "string", "vehicle_id": "string", "vehicle_km": "number", "vehicle_speed_kmh": "number", "fog_start_km": "int", "fog_end_km": "int", "distance_km": "number", "eta_min": "number", "severity": "string", "message_en": "string", "message_hi": "string", "sns_message_id": "string", "sent_ms": "int"}
+  }
+}
