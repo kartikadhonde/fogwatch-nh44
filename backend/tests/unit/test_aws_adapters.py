@@ -1,4 +1,4 @@
-"""Unit tests for AWS adapters (DynamoDB, SQS, SNS, DynamoDB Streams wire format, EMF)."""
+"""Unit tests for AWS adapters (DynamoDB, SQS, SNS, DynamoDB Streams wire format, EMF, SPA proxy)."""
 from __future__ import annotations
 
 import json
@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pytest
 
-from common import config, metrics, store, stream_adapter
+from common import config, dynamo_store, metrics, store, stream_adapter
 from common.http_envelope import from_dynamodb_stream_image
 from handlers import alert_engine, frontend_proxy, read_api
 
@@ -48,10 +48,10 @@ def test_sqs_publish_batches_and_requires_url(monkeypatch):
             return {"Successful": [{"Id": e["Id"]} for e in Entries], "Failed": []}
 
     monkeypatch.setenv("TELEMETRY_QUEUE_URL", "https://sqs.ap-south-1.amazonaws.com/123/q.fifo")
-    monkeypatch.setattr(stream_adapter, "aws_client", lambda *a, **kw: FakeSQS())
+    monkeypatch.setattr("common.aws_clients.get_sqs_client", lambda: FakeSQS())
 
-    res = stream_adapter.publish_pings([{"vehicle_id": f"V{i}"} for i in range(260)])
-    assert res == {"published": 260, "failed": 0}
+    res = stream_adapter.publish_pings([{"vehicle_id": f"V{i}"} for i in range(60)])
+    assert res["published"] == 60 and res["failed"] == 0 and res["messages"] == 2
     assert len(sent_batches) == 1 and len(sent_batches[0][1]) == 2
     assert sent_batches[0][1][0]["MessageGroupId"] == "NH44"
     assert sent_batches[0][1][0]["MessageDeduplicationId"]
@@ -59,7 +59,7 @@ def test_sqs_publish_batches_and_requires_url(monkeypatch):
     good, bad = stream_adapter.extract_pings({
         "Records": [{"eventSource": "aws:sqs", "messageId": "m1", "body": sent_batches[0][1][0]["MessageBody"]}]
     })
-    assert len(good) == 250 and bad == []
+    assert len(good) == 50 and bad == []
 
 
 def test_dynamo_table_adapter(monkeypatch):
@@ -69,9 +69,6 @@ def test_dynamo_table_adapter(monkeypatch):
         pass
 
     class FakeBatch:
-        def __init__(self):
-            self.deletes = []
-
         def __enter__(self):
             return self
 
@@ -79,25 +76,11 @@ def test_dynamo_table_adapter(monkeypatch):
             return False
 
         def delete_item(self, Key):
-            self.deletes.append((Key["pk"], Key["sk"]))
             stored.pop((Key["pk"], Key["sk"]), None)
-
-    class FakePaginator:
-        def __init__(self, op):
-            self.op = op
-
-        def paginate(self, **kwargs):
-            if self.op == "query" and kwargs.get("IndexName") == "GSI1":
-                items = [v for v in stored.values() if v.get("gsi1_pk") == "DIR#NH44#NB"]
-                return [{"Items": items}]
-            return [{"Items": list(stored.values())}]
 
     class FakeClient:
         class exceptions:
             ConditionalCheckFailedException = CondErr
-
-        def get_paginator(self, op):
-            return FakePaginator(op)
 
     class FakeTable:
         meta = type("M", (), {"client": FakeClient()})()
@@ -108,19 +91,21 @@ def test_dynamo_table_adapter(monkeypatch):
                 raise CondErr("exists")
             stored[k] = Item
 
-        def get_item(self, Key):
+        def get_item(self, Key, ConsistentRead=False):
             it = stored.get((Key["pk"], Key["sk"]))
             return {"Item": it} if it else {}
+
+        def query(self, **kwargs):
+            return {"Items": list(stored.values())}
+
+        def delete_item(self, Key):
+            stored.pop((Key["pk"], Key["sk"]), None)
 
         def batch_writer(self):
             return FakeBatch()
 
-    class FakeResource:
-        def Table(self, name):
-            return FakeTable()
-
-    monkeypatch.setattr(store, "aws_resource", lambda *a, **kw: FakeResource())
-    tbl = store.DynamoTable("veh-test", "pk", "sk", "ap-south-1")
+    monkeypatch.setattr(dynamo_store, "get_ddb_table", lambda name: FakeTable())
+    tbl = store.DynamoTable("veh-test", "pk", "sk")
 
     tbl.put_item({"pk": "DEDUP#C1", "sk": "VEH#V1", "gsi1_pk": "DIR#NH44#NB", "gsi1_sk": 17.5}, if_not_exists=True)
     with pytest.raises(store.ConditionalCheckFailedException):
@@ -130,7 +115,7 @@ def test_dynamo_table_adapter(monkeypatch):
     assert got["gsi1_sk"] == pytest.approx(17.5) and isinstance(stored[("DEDUP#C1", "VEH#V1")]["gsi1_sk"], Decimal)
     assert tbl.query_gsi1("DIR#NH44#NB", 20.0, 10.0) == []
     assert len(tbl.query_gsi1("DIR#NH44#NB", 10.0, 20.0)) == 1
-    assert tbl.clear_all() == 1 and stored == {}
+    assert tbl.delete_partition("DEDUP#C1") == 1 and stored == {}
 
 
 def test_sns_publish_emf_and_health(monkeypatch, capsys):
@@ -145,7 +130,7 @@ def test_sns_publish_emf_and_health(monkeypatch, capsys):
             published.append(kwargs)
             return {"MessageId": "sns-msg-1"}
 
-    monkeypatch.setattr(alert_engine, "aws_client", lambda *a, **kw: FakeSNS())
+    monkeypatch.setattr(alert_engine, "get_sns_client", lambda: FakeSNS())
     mid = alert_engine.publish({
         "corridor_dir": "NH44#NB",
         "severity": "DENSE",

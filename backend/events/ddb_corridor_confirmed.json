@@ -1,0 +1,6 @@
+{"Records": [{"eventID": "1", "eventName": "INSERT", "eventSource": "aws:dynamodb",
+  "dynamodb": {"SequenceNumber": "000000000000000000001",
+    "NewImage": {"corridor_dir": {"S": "NH44#NB"}, "corridor_id": {"S": "FOG-NB-28-1797600000"},
+      "start_km": {"N": "28"}, "end_km": {"N": "34"}, "status": {"S": "CONFIRMED_FOG"}, "severity": {"S": "DENSE"},
+      "confidence": {"N": "0.93"}, "avg_speed_kmh": {"N": "24"}, "cell_count": {"N": "7"},
+      "created_ms": {"N": "1797600000000"}, "updated_ms": {"N": "1797600000000"}}}}]}

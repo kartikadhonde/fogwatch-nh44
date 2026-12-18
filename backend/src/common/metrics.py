@@ -16,7 +16,7 @@ def emit_metric(name: str, value: float = 1, unit: str = "Count", dimensions: di
     try:
         COUNTERS[name] = COUNTERS.get(name, 0) + value
         s = get_settings()
-        if s.store_backend == "DYNAMODB" or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        if s.store_backend == "DYNAMODB" or s.ingestion_transport != "LOCAL" or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
             dims = dimensions or {"Corridor": "NH44"}
             emf = {
                 "_aws": {
@@ -31,8 +31,8 @@ def emit_metric(name: str, value: float = 1, unit: str = "Count", dimensions: di
                 name: value,
             }
             print(json.dumps(emf))
-    except Exception:  # observability must never break the pipeline
-        log.exception("metric emit failed")
+    except Exception:  # observability must never break ingestion or alerting
+        log.exception("metric emit failed: %s", name)
 
 
 def reset_metrics() -> None:

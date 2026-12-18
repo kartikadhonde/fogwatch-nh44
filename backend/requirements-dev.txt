@@ -1,0 +1,6 @@
+pytest
+ruff
+boto3
+moto[dynamodb,dynamodbstreams,sqs,kinesis,sns,cloudwatch]>=5
+aws-sam-cli
+cfn-lint

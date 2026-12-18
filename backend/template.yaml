@@ -1,0 +1,329 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: FogWatch NH-44 - Real-Time Winter Fog Corridor Detection and Upstream Alert System
+
+Parameters:
+  IngestionTransport:
+    Type: String
+    Default: SQS
+    AllowedValues: [SQS, KINESIS]
+    Description: Use SQS on AWS Free Account Plan; use KINESIS on Paid Account Plan
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: Frontend origin URL for CORS (lock to Amplify HTTPS URL after UI deploy)
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address subscribed to FogAlertsTopic for live demo proof
+
+Conditions:
+  UseSQS: !Equals [!Ref IngestionTransport, SQS]
+  UseKinesis: !Equals [!Ref IngestionTransport, KINESIS]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [x86_64]
+    Timeout: 20
+    MemorySize: 256
+    CodeUri: src/
+    Environment:
+      Variables:
+        INGESTION_TRANSPORT: !Ref IngestionTransport
+        CELL_STATE_TABLE: !Ref CellStateTable
+        FOG_CORRIDORS_TABLE: !Ref FogCorridorsTable
+        VEHICLE_STATE_TABLE: !Ref VehicleStateTable
+        FOG_ALERTS_TOPIC_ARN: !Ref FogAlertsTopic
+        CLOUDWATCH_NAMESPACE: FogWatch/NH44
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+        TELEMETRY_QUEUE_URL: !If [UseSQS, !Ref TelemetryQueue, '']
+        TELEMETRY_STREAM_NAME: !If [UseKinesis, !Ref TelemetryStream, '']
+
+Resources:
+  FogWatchHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [Content-Type, X-Request-Id]
+        MaxAge: 600
+
+  # FIFO + one message group serializes the aggregator so CellState read-modify-write
+  # never loses samples under concurrent invocations.
+  TelemetryDLQ:
+    Type: AWS::SQS::Queue
+    Condition: UseSQS
+    Properties:
+      FifoQueue: true
+      MessageRetentionPeriod: 86400
+
+  TelemetryQueue:
+    Type: AWS::SQS::Queue
+    Condition: UseSQS
+    Properties:
+      FifoQueue: true
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 3600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt TelemetryDLQ.Arn
+        maxReceiveCount: 3
+
+  # One shard keeps aggregation serial for the same reason (ParallelizationFactor 1).
+  TelemetryStream:
+    Type: AWS::Kinesis::Stream
+    Condition: UseKinesis
+    Properties:
+      ShardCount: 1
+      RetentionPeriodHours: 24
+      StreamModeDetails:
+        StreamMode: PROVISIONED
+
+  CellStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: corridor_dir, AttributeType: S }
+        - { AttributeName: km_index, AttributeType: N }
+      KeySchema:
+        - { AttributeName: corridor_dir, KeyType: HASH }
+        - { AttributeName: km_index, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: ttl_epoch
+        Enabled: true
+
+  FogCorridorsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: corridor_dir, AttributeType: S }
+        - { AttributeName: corridor_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: corridor_dir, KeyType: HASH }
+        - { AttributeName: corridor_id, KeyType: RANGE }
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      TimeToLiveSpecification:
+        AttributeName: ttl_epoch
+        Enabled: true
+
+  VehicleStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1_pk, AttributeType: S }
+        - { AttributeName: gsi1_sk, AttributeType: N }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - { AttributeName: gsi1_pk, KeyType: HASH }
+            - { AttributeName: gsi1_sk, KeyType: RANGE }
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl_epoch
+        Enabled: true
+
+  FogAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-fog-alerts'
+
+  FogAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+      TopicArn: !Ref FogAlertsTopic
+
+  TelemetryIngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.telemetry_ingest.lambda_handler
+      Policies:
+        - !If
+          - UseSQS
+          - Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [sqs:SendMessage, sqs:SendMessageBatch]
+                Resource: !GetAtt TelemetryQueue.Arn
+          - Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [kinesis:PutRecord, kinesis:PutRecords, kinesis:DescribeStream, kinesis:DescribeStreamSummary]
+                Resource: !GetAtt TelemetryStream.Arn
+        - CloudWatchPutMetricPolicy: {}
+      Events:
+        PostBatch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FogWatchHttpApi
+            Path: /api/v1/telemetry/batch
+            Method: POST
+
+  FogAggregatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.fog_aggregator.lambda_handler
+      Timeout: 30
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CellStateTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogCorridorsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref VehicleStateTable
+        - !If
+          - UseSQS
+          - Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility]
+                Resource: !GetAtt TelemetryQueue.Arn
+          - Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [kinesis:DescribeStream, kinesis:DescribeStreamSummary, kinesis:GetRecords, kinesis:GetShardIterator, kinesis:ListShards]
+                Resource: !GetAtt TelemetryStream.Arn
+        - CloudWatchPutMetricPolicy: {}
+
+  FogAggregatorSqsMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: UseSQS
+    Properties:
+      EventSourceArn: !GetAtt TelemetryQueue.Arn
+      FunctionName: !GetAtt FogAggregatorFunction.Arn
+      BatchSize: 10
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
+  FogAggregatorKinesisMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: UseKinesis
+    Properties:
+      EventSourceArn: !GetAtt TelemetryStream.Arn
+      FunctionName: !GetAtt FogAggregatorFunction.Arn
+      StartingPosition: LATEST
+      BatchSize: 100
+      MaximumBatchingWindowInSeconds: 2
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 3
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
+  AlertEngineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.alert_engine.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref VehicleStateTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt FogAlertsTopic.TopicName
+        - CloudWatchPutMetricPolicy: {}
+      Events:
+        CorridorConfirmedStream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt FogCorridorsTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 25
+            MaximumBatchingWindowInSeconds: 1
+            BisectBatchOnFunctionError: true
+            MaximumRetryAttempts: 3
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["INSERT", "MODIFY"], "dynamodb": {"NewImage": {"status": {"S": ["CONFIRMED_FOG"]}}}}'
+
+  DecaySweeperFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.decay_sweeper.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CellStateTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogCorridorsTable
+        - CloudWatchPutMetricPolicy: {}
+      Events:
+        MinuteSweep:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: 'rate(1 minute)'
+            FlexibleTimeWindow:
+              Mode: 'OFF'
+            State: ENABLED
+
+  ReadApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.read_api.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref CellStateTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref FogCorridorsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref VehicleStateTable
+      Events:
+        GetHealth:    { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/health, Method: GET } }
+        GetCorridors: { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/corridors, Method: GET } }
+        GetCells:     { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/cells, Method: GET } }
+        GetVehicles:  { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/vehicles, Method: GET } }
+        GetAlerts:    { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/alerts, Method: GET } }
+        GetSummary:   { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/metrics/summary, Method: GET } }
+
+  ScenarioControllerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.scenario_controller.lambda_handler
+      Timeout: 30
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CellStateTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogCorridorsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref VehicleStateTable
+        - !If
+          - UseSQS
+          - Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [sqs:SendMessage, sqs:SendMessageBatch]
+                Resource: !GetAtt TelemetryQueue.Arn
+          - Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [kinesis:PutRecord, kinesis:PutRecords, kinesis:DescribeStream, kinesis:DescribeStreamSummary]
+                Resource: !GetAtt TelemetryStream.Arn
+      Events:
+        RunScenario:   { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/scenarios/run, Method: POST } }
+        ResetScenario: { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/scenarios/reset, Method: POST } }
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base HTTPS URL for FogWatch NH-44 HTTP API (set as VITE_API_BASE_URL)
+    Value: !Sub 'https://${FogWatchHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  FogAlertsTopicArn:
+    Description: SNS Topic ARN for upstream fog alerts
+    Value: !Ref FogAlertsTopic
+  CellStateTableName:
+    Value: !Ref CellStateTable
+  FogCorridorsTableName:
+    Value: !Ref FogCorridorsTable
+  VehicleStateTableName:
+    Value: !Ref VehicleStateTable

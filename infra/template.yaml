@@ -389,6 +389,7 @@ Resources:
                   - !GetAtt CellStateTable.Arn
                   - !GetAtt FogCorridorsTable.Arn
                   - !GetAtt VehicleStateTable.Arn
+                  - !Sub '${VehicleStateTable.Arn}/index/GSI1'
 
   FogAggregatorRole:
     Type: AWS::IAM::Role

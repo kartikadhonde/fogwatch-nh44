@@ -1,0 +1,2 @@
+# Runtime dependencies for the Lambda bundle.
+# boto3 ships with the python3.12 Lambda runtime, so nothing extra is packaged.

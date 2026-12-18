@@ -1,0 +1,3 @@
+{"version": "2.0", "routeKey": "POST /api/v1/scenarios/run", "rawPath": "/api/v1/scenarios/run", "rawQueryString": "",
+ "headers": {"content-type": "application/json"}, "requestContext": {"requestId": "req-run", "http": {"method": "POST", "path": "/api/v1/scenarios/run"}},
+ "body": "{\"scenario_id\": \"DENSE_FOG_KARNAL\"}", "isBase64Encoded": false}

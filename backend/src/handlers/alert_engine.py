@@ -1,15 +1,18 @@
 """FogCorridors stream (CONFIRMED_FOG) -> upstream ETA cone -> idempotent bilingual alerts."""
 from __future__ import annotations
 
+import logging
 import uuid
 
 from common import stream_adapter
+from common.aws_clients import get_sns_client
 from common.clock import now_ms
-from common.config import aws_client, get_settings
-from common.http_envelope import from_dynamodb_stream_image
+from common.config import get_settings
 from common.metrics import emit_metric
 from common.store import OUTBOX, ConditionalCheckFailedException, get_table
 from core.eta_filter import eta_to_fog, upstream_range
+
+log = logging.getLogger("fogwatch.alert_engine")
 
 DIR_EN = {"NB": "northbound (towards Kurukshetra)", "SB": "southbound (towards Panipat)"}
 DIR_HI = {"NB": "उत्तर दिशा (कुरुक्षेत्र की ओर)", "SB": "दक्षिण दिशा (पानीपत की ओर)"}
@@ -30,12 +33,12 @@ def build_messages(c: dict, dist: float, eta: float) -> tuple[str, str]:
 
 
 def publish(alert: dict) -> str:
-    """Publish bilingual alert to SNS when configured, else append to local OUTBOX."""
-    s = get_settings()
+    """Publish to SNS (AWS modes) or the local outbox. Returns the message id."""
     subject = f"FogWatch NH-44 {alert['severity']} fog alert"
-    message = f"{alert['message_en']}\n{alert['message_hi']}"
-    if s.fog_alerts_topic_arn:
-        resp = aws_client("sns", s.aws_region).publish(
+    message = f"{alert['message_en']}\n\n{alert['message_hi']}"
+    s = get_settings()
+    if s.fog_alerts_topic_arn and (s.store_backend == "DYNAMODB" or s.ingestion_transport != "LOCAL"):
+        res = get_sns_client().publish(
             TopicArn=s.fog_alerts_topic_arn,
             Subject=subject,
             Message=message,
@@ -44,7 +47,7 @@ def publish(alert: dict) -> str:
                 "severity": {"DataType": "String", "StringValue": alert["severity"]},
             },
         )
-        return resp["MessageId"]
+        return res["MessageId"]
     mid = f"local-{uuid.uuid4()}"
     OUTBOX.append({"MessageId": mid, "Subject": subject, "Message": message})
     return mid
@@ -94,8 +97,9 @@ def lambda_handler(event, context):
         try:
             if not stream_adapter.corridor_stream_filter(rec):
                 continue
-            process_corridor(from_dynamodb_stream_image(rec["dynamodb"]["NewImage"]), now)
+            process_corridor(stream_adapter.deserialize_image(rec["dynamodb"]["NewImage"]), now)
         except Exception:
+            log.exception("alert processing failed")
             seq = (rec.get("dynamodb") or {}).get("SequenceNumber")
             if seq:
                 failed.append(seq)
