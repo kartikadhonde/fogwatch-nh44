@@ -1,12 +1,14 @@
 """GET endpoints for the command center."""
 from __future__ import annotations
 
+from common.clock import now_ms
 from common.config import get_settings
 from common.http_envelope import error_response, ok_response
 from common.metrics import COUNTERS
 from common.store import get_table
 
 DIRS = ("NB", "SB")
+VEHICLE_FRESH_MS = 180_000  # same freshness rule as the alert engine
 
 
 def _dirs(q: dict) -> tuple[str, ...]:
@@ -34,9 +36,10 @@ def get_cells(q):
 
 
 def get_vehicles(q):
-    out = []
+    out, now = [], now_ms()
     for d in _dirs(q):
-        out += get_table("vehicles").query_gsi1(f"DIR#NH44#{d}", 0.0, 61.0)
+        out += [v for v in get_table("vehicles").query_gsi1(f"DIR#NH44#{d}", 0.0, 61.0)
+                if now - int(v.get("updated_ms", 0)) <= VEHICLE_FRESH_MS]
     return {"vehicles": out}
 
 

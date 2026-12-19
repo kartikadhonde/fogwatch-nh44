@@ -17,8 +17,14 @@ def _boto3():
     return boto3
 
 
+def _cfg():
+    """Fail fast: botocore's 60 s defaults exceed the 15-30 s Lambda timeouts."""
+    from botocore.config import Config
+    return Config(connect_timeout=5, read_timeout=10, retries={"total_max_attempts": 3, "mode": "standard"})
+
+
 def get_dynamodb_resource():
-    return _get("ddb", lambda: _boto3().resource("dynamodb", region_name=get_settings().aws_region))
+    return _get("ddb", lambda: _boto3().resource("dynamodb", region_name=get_settings().aws_region, config=_cfg()))
 
 
 def get_table(name: str):
@@ -26,19 +32,19 @@ def get_table(name: str):
 
 
 def get_sqs_client():
-    return _get("sqs", lambda: _boto3().client("sqs", region_name=get_settings().aws_region))
+    return _get("sqs", lambda: _boto3().client("sqs", region_name=get_settings().aws_region, config=_cfg()))
 
 
 def get_kinesis_client():
-    return _get("kinesis", lambda: _boto3().client("kinesis", region_name=get_settings().aws_region))
+    return _get("kinesis", lambda: _boto3().client("kinesis", region_name=get_settings().aws_region, config=_cfg()))
 
 
 def get_sns_client():
-    return _get("sns", lambda: _boto3().client("sns", region_name=get_settings().aws_region))
+    return _get("sns", lambda: _boto3().client("sns", region_name=get_settings().aws_region, config=_cfg()))
 
 
 def get_cloudwatch_client():
-    return _get("cw", lambda: _boto3().client("cloudwatch", region_name=get_settings().aws_region))
+    return _get("cw", lambda: _boto3().client("cloudwatch", region_name=get_settings().aws_region, config=_cfg()))
 
 
 def reset_clients() -> None:

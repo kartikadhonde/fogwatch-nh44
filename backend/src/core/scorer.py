@@ -13,6 +13,7 @@ OPP_SLOW_FULL_RATIO = 0.45                          # opposing lane at/below => 
 OPP_SPARSE_PRIOR = 0.40                             # neutral prior when opposing lane < 3 vehicles
 CRAWL_MIN, CRAWL_MAX, CRAWL_MAX_STD = 12.0, 42.0, 9.0
 DEAD_STOP_KMH, JAM_STD = 10.0, 14.0
+FOG_CREEP_MIN_KMH = 2.0                             # below this traffic is stopped, not creeping
 JAM_SCORE_CAP = 0.75
 TOLL_BASELINE_MAX, TOLL_NORMAL_RATIO = 25.0, 0.65
 INCIDENT_OWN_RATIO = 0.65
@@ -37,6 +38,13 @@ def baseline_for(km_index: int) -> float:
 
 def _clamp(x: float) -> float:
     return max(0.0, min(1.0, x))
+
+
+def _fog_creep(mean_speed: float, std_speed: float, opp_ratio: float | None) -> bool:
+    """Zero-visibility fog: both carriageways creep steadily below 10 km/h. A dead-stop jam is
+    stop-and-go (high spread), fully stopped, or confined to one side."""
+    return (mean_speed >= FOG_CREEP_MIN_KMH and std_speed <= CRAWL_MAX_STD
+            and opp_ratio is not None and opp_ratio <= OPP_SLOW_FULL_RATIO)
 
 
 def score_cell_v2(mean_speed: float, std_speed: float, n_vehicles: int, baseline: float,
@@ -64,7 +72,7 @@ def score_cell_v2(mean_speed: float, std_speed: float, n_vehicles: int, baseline
 
     if opp_ratio is not None and opp_ratio >= OPP_FAST_RATIO and ratio < INCIDENT_OWN_RATIO:
         cls = "INCIDENT_ONE_LANE"
-    elif mean_speed < DEAD_STOP_KMH or std_speed > JAM_STD:
+    elif std_speed > JAM_STD or (mean_speed < DEAD_STOP_KMH and not _fog_creep(mean_speed, std_speed, opp_ratio)):
         cls = "JAM_STOP_AND_GO"
         score = min(score, JAM_SCORE_CAP)
     elif score >= SUSPECT_THRESHOLD:

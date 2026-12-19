@@ -34,11 +34,17 @@ export function useDashboard() {
         setData((d) => ({ ...d, health: null, error: e instanceof Error ? e.message : String(e) }))
       }
     }
-    load()
-    const id = setInterval(load, POLL_MS)
+    // Chain the next poll after the current one finishes: a slow network can never stack
+    // overlapping requests, and an older response can never overwrite a newer one.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const loop = async () => {
+      await load()
+      if (!ctrl.signal.aborted) timer = setTimeout(loop, POLL_MS)
+    }
+    loop()
     return () => {
       ctrl.abort()
-      clearInterval(id)
+      clearTimeout(timer)
     }
   }, [tick])
 

@@ -13,21 +13,43 @@ export function normalizeBase(url: string | undefined): string {
 
 const BASE = normalizeBase(import.meta.env.VITE_API_BASE_URL)
 
-interface Opts { method?: 'GET' | 'POST'; body?: unknown; signal?: AbortSignal; query?: Record<string, string> }
+interface Opts {
+  method?: 'GET' | 'POST'; body?: unknown; signal?: AbortSignal; query?: Record<string, string>; timeoutMs?: number
+}
+
+export const REQUEST_TIMEOUT_MS = 8000
 
 export async function request<T>(path: string, opts: Opts = {}, base: string = BASE): Promise<T> {
   const qs = opts.query ? '?' + new URLSearchParams(opts.query).toString() : ''
-  const res = await fetch(`${normalizeBase(base)}${path}${qs}`, {
-    method: opts.method ?? 'GET',
-    headers: opts.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    signal: opts.signal,
-  })
+  // One controller aborts on either the caller's signal or our timeout, so a stalled
+  // connection can never hang a request forever.
+  const ctrl = new AbortController()
+  let timedOut = false
+  const onAbort = () => ctrl.abort()
+  if (opts.signal?.aborted) ctrl.abort()
+  opts.signal?.addEventListener('abort', onAbort)
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort() }, opts.timeoutMs ?? REQUEST_TIMEOUT_MS)
+  let res: Response
   let json: { ok?: boolean; data?: T; error?: { code: string; message: string; details?: unknown } }
   try {
-    json = await res.json()
-  } catch {
-    throw new ApiError('BAD_RESPONSE', `Non-JSON response (${res.status})`, res.status)
+    res = await fetch(`${normalizeBase(base)}${path}${qs}`, {
+      method: opts.method ?? 'GET',
+      headers: opts.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: ctrl.signal,
+    })
+    try {
+      json = await res.json()
+    } catch (e) {
+      if (ctrl.signal.aborted) throw e
+      throw new ApiError('BAD_RESPONSE', `Non-JSON response (${res.status})`, res.status)
+    }
+  } catch (e) {
+    if (timedOut) throw new ApiError('TIMEOUT', 'API did not respond in time', 0)
+    throw e
+  } finally {
+    clearTimeout(timer)
+    opts.signal?.removeEventListener('abort', onAbort)
   }
   if (!json.ok) {
     const e = json.error ?? { code: 'UNKNOWN', message: `HTTP ${res.status}` }

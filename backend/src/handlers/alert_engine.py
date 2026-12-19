@@ -19,6 +19,8 @@ DIR_HI = {"NB": "उत्तर दिशा (कुरुक्षेत्र
 SEV_HI = {"DENSE": "घना", "MODERATE": "मध्यम"}
 
 
+VEHICLE_FRESH_MS = 180_000  # no report for 3 min => don't alert on a stale position
+
 def build_messages(c: dict, dist: float, eta: float) -> tuple[str, str]:
     d, s, e = c["corridor_dir"].split("#")[1], int(c["start_km"]), int(c["end_km"])
     sev = c["severity"]
@@ -59,6 +61,9 @@ def process_corridor(c: dict, now: int) -> int:
     vtab = get_table("vehicles")
     sent = 0
     for v in vtab.query_gsi1(f"DIR#NH44#{d}", lo, hi):
+        if now - int(v.get("updated_ms", 0)) > VEHICLE_FRESH_MS:
+            emit_metric("AlertSkipped_STALE_VEHICLE")  # signal lost: position and speed are unknown
+            continue
         eta, status = eta_to_fog(d, float(v["exact_km"]), float(v["speed_kmh"]),
                                  float(c["start_km"]), float(c["end_km"]))
         if status != "ALERT_ELIGIBLE":
@@ -83,7 +88,12 @@ def process_corridor(c: dict, now: int) -> int:
                  "fog_end_km": int(c["end_km"]), "distance_km": round(dist, 2), "eta_min": eta,
                  "severity": c["severity"], "message_en": en, "message_hi": hi_msg, "sent_ms": now,
                  "ttl_epoch": now // 1000 + 86400}
-        alert["sns_message_id"] = publish(alert)
+        try:
+            alert["sns_message_id"] = publish(alert)
+        except Exception:
+            # release the lock so the stream retry can deliver this alert instead of deduping it away
+            vtab.delete_item(f"DEDUP#{c['corridor_id']}", f"VEH#{v['vehicle_id']}")
+            raise
         vtab.put_item(alert)
         sent += 1
     emit_metric("AlertsDispatched", sent)

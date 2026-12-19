@@ -457,7 +457,7 @@ Resources:
                 Resource: '*'
               - Sid: QueryVehiclesAndLogAlerts
                 Effect: Allow
-                Action: ['dynamodb:Query', 'dynamodb:PutItem']
+                Action: ['dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:DeleteItem']
                 Resource:
                   - !GetAtt VehicleStateTable.Arn
                   - !Sub '${VehicleStateTable.Arn}/index/GSI1'

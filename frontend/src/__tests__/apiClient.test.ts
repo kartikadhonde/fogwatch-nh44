@@ -38,4 +38,13 @@ describe('apiClient', () => {
     ctrl.abort()
     await expect(p).rejects.toMatchObject({ name: 'AbortError' })
   })
+
+  it('times out a stalled request with a TIMEOUT ApiError', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_u, init) =>
+      new Promise((_r, reject) => init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))),
+    )
+    const err = await request('/api/v1/cells', { timeoutMs: 20 }).catch((e: ApiError) => e) as ApiError
+    expect(err).toBeInstanceOf(ApiError)
+    expect(err.code).toBe('TIMEOUT')
+  })
 })
