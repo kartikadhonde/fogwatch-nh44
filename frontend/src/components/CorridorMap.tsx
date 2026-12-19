@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
-import { CircleMarker, MapContainer, Marker, Polyline, TileLayer, Tooltip } from 'react-leaflet'
+import { CircleMarker, MapContainer, Marker, Polyline, TileLayer, Tooltip, useMapEvents } from 'react-leaflet'
 import L from 'leaflet'
-import { ANCHORS, cellPath, chainageToLatLng, vehicleLatLng } from '../lib/geo'
+import { ANCHORS, cellPath, chainageToLatLng, metersPerPx, vehicleLatLng } from '../lib/geo'
 import { CLASS_STYLE, NO_DATA_COLOR } from '../lib/style'
 import type { Cell, Vehicle } from '../lib/types'
 
@@ -9,6 +9,13 @@ interface Props {
   cells: Cell[]; vehicles: Vehicle[]; alertedIds: Set<string>
   selected: { dir: string; km: number } | null
   onSelect: (dir: string, km: number) => void
+}
+
+function ZoomWatcher({ onZoom }: { onZoom: (zoom: number) => void }) {
+  useMapEvents({
+    zoomend: (e) => onZoom(e.target.getZoom()),
+  })
+  return null
 }
 
 const labelIcon = (text: string) =>
@@ -20,6 +27,10 @@ const labelIcon = (text: string) =>
 
 export function CorridorMap({ cells, vehicles, alertedIds, selected, onSelect }: Props) {
   const [tilesFailed, setTilesFailed] = useState(false)
+  const [zoom, setZoom] = useState(11)
+  const mpp = metersPerPx(zoom)
+  const laneOffsetM = Math.max(12, 4 * mpp)
+  const vehOffsetM = Math.max(24, 9 * mpp)
   const byKey = useMemo(() => new Map(cells.map((c) => [`${c.corridor_dir}|${c.km_index}`, c])), [cells])
   const segments = useMemo(() => {
     const out: { dir: 'NB' | 'SB'; km: number; cell?: Cell }[] = []
@@ -31,6 +42,7 @@ export function CorridorMap({ cells, vehicles, alertedIds, selected, onSelect }:
   return (
     <div className="relative h-full w-full">
       <MapContainer center={chainageToLatLng(30)} zoom={11} className="h-full w-full rounded-lg" zoomControl attributionControl>
+        <ZoomWatcher onZoom={setZoom} />
         <TileLayer
           url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
           attribution='&copy; OpenStreetMap contributors'
@@ -44,7 +56,7 @@ export function CorridorMap({ cells, vehicles, alertedIds, selected, onSelect }:
         return (
           <Polyline
             key={`${dir}-${km}`}
-            positions={cellPath(km, dir)}
+            positions={cellPath(km, dir, laneOffsetM)}
             pathOptions={{
               color: isSel ? '#ffffff' : st?.color ?? NO_DATA_COLOR,
               weight: isSel ? 9 : fog ? 8 : 6,
@@ -67,7 +79,7 @@ export function CorridorMap({ cells, vehicles, alertedIds, selected, onSelect }:
         return (
           <CircleMarker
             key={v.vehicle_id}
-            center={vehicleLatLng(v.exact_km, v.corridor_dir)}
+            center={vehicleLatLng(v.exact_km, v.corridor_dir, vehOffsetM)}
             radius={alerted ? 4 : 2}
             pathOptions={{
               color: alerted ? '#f5a524' : parked ? '#66788a' : '#e6edf3',

@@ -43,3 +43,11 @@ def test_off_highway():
 def test_out_of_range():
     lat, lon, brg = chainage_to_lat_lon(60.5)
     assert snap_ping(lat, lon, brg) == (None, "OUT_OF_CORRIDOR_RANGE")
+
+
+def test_real_nh44_karnal_flyover_alignment():
+    # Real NH-44 Karnal bypass flyover point snaps cleanly; old sparse anchor ~1.6 km west does not.
+    snap, status = snap_ping(29.68591, 77.00542, 10.0)
+    assert status == "OK"
+    assert snap["offset_m"] < 20.0
+    assert snap_ping(29.68735, 76.98877, 10.0) == (None, "OFF_HIGHWAY")

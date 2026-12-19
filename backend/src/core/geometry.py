@@ -41,9 +41,13 @@ def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 ANCHORS: list[tuple[float, float]] = [(a["lat"], a["lon"]) for a in _contract()["anchors"]]
-SEG_LEN: list[float] = [haversine_km(*ANCHORS[i], *ANCHORS[i + 1]) for i in range(len(ANCHORS) - 1)]
+_RAW_POLYLINE = _contract().get("polyline")
+POLYLINE: list[tuple[float, float]] = (
+    [(float(p[0]), float(p[1])) for p in _RAW_POLYLINE] if _RAW_POLYLINE else ANCHORS
+)
+SEG_LEN: list[float] = [haversine_km(*POLYLINE[i], *POLYLINE[i + 1]) for i in range(len(POLYLINE) - 1)]
 SEG_START: list[float] = [sum(SEG_LEN[:i]) for i in range(len(SEG_LEN))]
-SEG_BRG: list[float] = [bearing_deg(*ANCHORS[i], *ANCHORS[i + 1]) for i in range(len(ANCHORS) - 1)]
+SEG_BRG: list[float] = [bearing_deg(*POLYLINE[i], *POLYLINE[i + 1]) for i in range(len(POLYLINE) - 1)]
 TOTAL_KM: float = sum(SEG_LEN)
 
 
@@ -53,7 +57,7 @@ def chainage_to_lat_lon(km: float) -> tuple[float, float, float]:
     for i, start in enumerate(SEG_START):
         if km <= start + SEG_LEN[i] or i == len(SEG_LEN) - 1:
             t = (km - start) / SEG_LEN[i] if SEG_LEN[i] else 0.0
-            (la1, lo1), (la2, lo2) = ANCHORS[i], ANCHORS[i + 1]
+            (la1, lo1), (la2, lo2) = POLYLINE[i], POLYLINE[i + 1]
             return la1 + (la2 - la1) * t, lo1 + (lo2 - lo1) * t, SEG_BRG[i]
     raise AssertionError("unreachable")
 
@@ -62,7 +66,7 @@ def _project(lat: float, lon: float) -> tuple[float, float, int]:
     """Project onto the polyline with a local equirectangular frame. Returns (exact_km, offset_km, seg)."""
     best = (math.inf, 0.0, 0)
     for i in range(len(SEG_LEN)):
-        (la1, lo1), (la2, lo2) = ANCHORS[i], ANCHORS[i + 1]
+        (la1, lo1), (la2, lo2) = POLYLINE[i], POLYLINE[i + 1]
         kx = math.cos(math.radians((la1 + la2) / 2)) * EARTH_R_KM * math.pi / 180
         ky = EARTH_R_KM * math.pi / 180
         bx, by = (lo2 - lo1) * kx, (la2 - la1) * ky
@@ -105,4 +109,4 @@ def snap_ping(lat: float, lon: float, heading_deg: float) -> tuple[dict | None, 
 
 
 def corridor_polyline() -> list[list[float]]:
-    return [[la, lo] for la, lo in ANCHORS]
+    return [[la, lo] for la, lo in POLYLINE]
