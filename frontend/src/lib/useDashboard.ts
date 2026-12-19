@@ -5,41 +5,82 @@ import type { Alert, Cell, Corridor, Health, Summary, Vehicle } from './types'
 export interface DashboardData {
   health: Health | null; cells: Cell[]; corridors: Corridor[]; vehicles: Vehicle[]
   alerts: Alert[]; summary: Summary | null; error: string | null; lastUpdated: number | null
+  degraded: boolean; isOffline: boolean
 }
 
 const EMPTY: DashboardData = {
-  health: null, cells: [], corridors: [], vehicles: [], alerts: [], summary: null, error: null, lastUpdated: null,
+  health: null, cells: [], corridors: [], vehicles: [], alerts: [], summary: null,
+  error: null, lastUpdated: null, degraded: false, isOffline: false,
 }
 const POLL_MS = Number(import.meta.env.VITE_POLL_INTERVAL_MS ?? 3000) || 3000
+const MAX_BACKOFF_MS = 30_000
+
+const errMsg = (r: PromiseRejectedResult) => (r.reason instanceof Error ? r.reason.message : String(r.reason))
 
 export function useDashboard() {
-  const [data, setData] = useState<DashboardData>(EMPTY)
+  const [data, setData] = useState<DashboardData>(() => ({
+    ...EMPTY,
+    isOffline: typeof navigator !== 'undefined' && navigator.onLine === false,
+  }))
   const [tick, setTick] = useState(0)
   const refresh = useCallback(() => setTick((t) => t + 1), [])
 
   useEffect(() => {
-    const ctrl = new AbortController()
-    const load = async () => {
-      try {
-        const s = ctrl.signal
-        const [health, cells, corridors, vehicles, alerts, summary] = await Promise.all([
-          api.health(s), api.cells(s), api.corridors(s), api.vehicles(s), api.alerts(s), api.summary(s),
-        ])
-        setData({
-          health, cells: cells.cells, corridors: corridors.corridors, vehicles: vehicles.vehicles,
-          alerts: alerts.alerts, summary, error: null, lastUpdated: Date.now(),
-        })
-      } catch (e) {
-        if (ctrl.signal.aborted) return
-        setData((d) => ({ ...d, health: null, error: e instanceof Error ? e.message : String(e) }))
-      }
+    const onOnline = () => {
+      setData((d) => ({ ...d, isOffline: false }))
+      refresh()
     }
-    // Chain the next poll after the current one finishes: a slow network can never stack
-    // overlapping requests, and an older response can never overwrite a newer one.
+    const onOffline = () => setData((d) => ({ ...d, isOffline: true, health: null, error: 'Browser offline' }))
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+    }
+  }, [refresh])
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    let failures = 0
     let timer: ReturnType<typeof setTimeout> | undefined
+
+    const load = async (): Promise<boolean> => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setData((d) => ({ ...d, isOffline: true, health: null, error: 'Browser offline' }))
+        return false
+      }
+      const s = ctrl.signal
+      const results = await Promise.allSettled([
+        api.health(s), api.cells(s), api.corridors(s), api.vehicles(s), api.alerts(s), api.summary(s),
+      ])
+      if (ctrl.signal.aborted) return false
+      const [h, c, co, v, a, sm] = results
+      const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      const anyOk = rejected.length < results.length
+
+      setData((d) => ({
+        health: h.status === 'fulfilled' ? h.value : null,
+        cells: c.status === 'fulfilled' ? c.value.cells : d.cells,
+        corridors: co.status === 'fulfilled' ? co.value.corridors : d.corridors,
+        vehicles: v.status === 'fulfilled' ? v.value.vehicles : d.vehicles,
+        alerts: a.status === 'fulfilled' ? a.value.alerts : d.alerts,
+        summary: sm.status === 'fulfilled' ? sm.value : d.summary,
+        lastUpdated: anyOk ? Date.now() : d.lastUpdated,
+        error: rejected.length > 0 ? errMsg(rejected[0]) : null,
+        degraded: anyOk && rejected.length > 0,
+        isOffline: false,
+      }))
+      return rejected.length === 0
+    }
+
+    // Chain polls after completion with exponential backoff on errors so slow/offline
+    // connections never pile up overlapping requests or hammer an unreachable API.
     const loop = async () => {
-      await load()
-      if (!ctrl.signal.aborted) timer = setTimeout(loop, POLL_MS)
+      const ok = await load()
+      if (ctrl.signal.aborted) return
+      failures = ok ? 0 : Math.min(failures + 1, 4)
+      const delay = ok ? POLL_MS : Math.min(POLL_MS * 2 ** failures, MAX_BACKOFF_MS)
+      timer = setTimeout(loop, delay)
     }
     loop()
     return () => {

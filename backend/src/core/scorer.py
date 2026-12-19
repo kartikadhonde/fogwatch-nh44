@@ -72,7 +72,9 @@ def score_cell_v2(mean_speed: float, std_speed: float, n_vehicles: int, baseline
 
     if opp_ratio is not None and opp_ratio >= OPP_FAST_RATIO and ratio < INCIDENT_OWN_RATIO:
         cls = "INCIDENT_ONE_LANE"
-    elif std_speed > JAM_STD or (mean_speed < DEAD_STOP_KMH and not _fog_creep(mean_speed, std_speed, opp_ratio)):
+    elif (std_speed > JAM_STD and ratio < INCIDENT_OWN_RATIO) or (
+        mean_speed < DEAD_STOP_KMH and not _fog_creep(mean_speed, std_speed, opp_ratio)
+    ):
         cls = "JAM_STOP_AND_GO"
         score = min(score, JAM_SCORE_CAP)
     elif score >= SUSPECT_THRESHOLD:

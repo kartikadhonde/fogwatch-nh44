@@ -73,8 +73,12 @@ def lambda_handler(event, context):
     vtab, cells_tab = get_table("vehicles"), get_table("cells")
     cells_by_dir = {d: load_cells(d) for d in DIRS}
     touched: set[tuple[str, int]] = set()
-    rejected = out_of_order = 0
-    latest_ts: dict[str, int] = {}  # newest report already applied per vehicle
+    rejected = out_of_order = aggregated = 0
+    vids = list(dict.fromkeys(str(p["vehicle_id"]) for _, p in items if isinstance(p, dict) and p.get("vehicle_id")))
+    latest_ts: dict[str, int] = {
+        str(v["vehicle_id"]): int(v["updated_ms"])
+        for v in vtab.batch_get([(f"VEH#{vid}", "LATEST") for vid in vids])
+    }
 
     for item_id, p in items:
         try:
@@ -87,13 +91,11 @@ def lambda_handler(event, context):
             rejected += 1
             continue
         ts = int(raw_ts)
-        if vid not in latest_ts:
-            prev = vtab.get_item(f"VEH#{vid}", "LATEST")
-            latest_ts[vid] = int(prev["updated_ms"]) if prev else -1
-        if ts < latest_ts[vid]:  # a delayed report must not move the car back in time
+        if ts < latest_ts.get(vid, -1):  # a delayed report must not move the car back in time
             out_of_order += 1
             continue
         latest_ts[vid] = ts
+        aggregated += 1
         d, k = snap["direction"], snap["km_index"]
         vtab.put_item({"pk": f"VEH#{vid}", "sk": "LATEST", "gsi1_pk": f"DIR#NH44#{d}",
                        "gsi1_sk": snap["exact_km"], "vehicle_id": vid, "corridor_dir": snap["corridor_dir"],
@@ -117,7 +119,7 @@ def lambda_handler(event, context):
                 cells_tab.put_item(cells_by_dir[d][k])
         apply_corridors(cells_by_dir, now)
 
-    emit_metric("PingsAggregated", len(items) - len(failed))
+    emit_metric("PingsAggregated", aggregated)
     emit_metric("PingsOffCorridor", rejected)
     emit_metric("PingsOutOfOrder", out_of_order)
     emit_metric("PoisonRecords", len(failed))

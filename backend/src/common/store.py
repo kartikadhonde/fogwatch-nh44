@@ -24,12 +24,17 @@ class LocalTable:
     def _key(self, item: dict) -> tuple:
         return (item[self.pk], item[self.sk])
 
-    def put_item(self, item: dict, if_not_exists: bool = False) -> None:
+    def put_item(self, item: dict, if_not_exists: bool = False,
+                 expected_last_ping_ms: int | None = None) -> None:
         key = self._key(item)
         with LOCK:
             old = self.items.get(key)
             if if_not_exists and old is not None:
                 raise ConditionalCheckFailedException(f"{self.name}: {key} exists")
+            if expected_last_ping_ms is not None and (
+                old is None or int(old.get("last_ping_ms", -1)) != expected_last_ping_ms
+            ):
+                raise ConditionalCheckFailedException(f"{self.name}: {key} last_ping_ms changed")
             self.items[key] = to_dynamodb(copy.deepcopy(item))
             if self.stream:
                 self.stream_records.append({
@@ -45,6 +50,10 @@ class LocalTable:
     def get_item(self, pk, sk) -> dict | None:
         it = self.items.get((pk, sk))
         return from_dynamodb(copy.deepcopy(it)) if it else None
+
+    def batch_get(self, keys: list[tuple]) -> list[dict]:
+        with LOCK:
+            return [from_dynamodb(copy.deepcopy(self.items[k])) for k in keys if k in self.items]
 
     def query(self, pk, sk_between: tuple | None = None) -> list[dict]:
         with LOCK:

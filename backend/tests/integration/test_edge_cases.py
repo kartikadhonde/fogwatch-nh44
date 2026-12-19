@@ -3,11 +3,12 @@ import json
 
 import pytest
 
-from common import clock, stream_adapter
+from common import clock, metrics, store, stream_adapter
 from common.store import get_table
+from core.corridor_merger import merge_corridors
 from core.scorer import score_cell_v2
 from core.simulator import make_ping
-from handlers import alert_engine, read_api, scenario_controller, telemetry_ingest
+from handlers import alert_engine, decay_sweeper, read_api, scenario_controller, telemetry_ingest
 
 
 def post(fn, path, body):
@@ -133,3 +134,86 @@ def test_aws_clients_use_short_timeouts():
     from common import aws_clients
     cfg = aws_clients.get_sqs_client().meta.config
     assert (cfg.connect_timeout, cfg.read_timeout) == (5, 10)
+
+
+# --- 1.3 / 1.4 single stopped or slow car beside normal traffic --------------------------------
+
+@pytest.mark.parametrize("mean,std", [
+    (72.0, 36.0),  # 1 stopped (0) + 4 normal (90)
+    (77.0, 26.0),  # 1 sleepy (25) + 4 normal (90)
+])
+def test_single_outlier_car_in_flowing_traffic_is_clear(mean, std):
+    r = score_cell_v2(mean, std, 5, 90, 90, 5, 90, 0)
+    assert r["classification"] == "CLEAR" and r["score"] < 0.05
+
+
+# --- 2.4 signal-lost clearance vs recovery -----------------------------------------------------
+
+def test_decay_marks_signal_lost_reason():
+    run("DENSE_FOG_KARNAL")
+    clock.advance(100_000)
+    decay_sweeper.lambda_handler({}, None)
+    clock.advance(60_000)
+    decay_sweeper.lambda_handler({}, None)
+    corrs = get_table("corridors").query("NH44#NB")
+    assert corrs and all(c["status"] == "CLEARED" and c["cleared_reason"] == "SIGNAL_LOST" for c in corrs)
+
+
+# --- 2.11 conditional decay prevents overwriting fresh ping ------------------------------------
+
+def test_conditional_put_guards_last_ping_ms():
+    tbl = get_table("cells")
+    tbl.put_item({"corridor_dir": "NH44#NB", "km_index": 30, "last_ping_ms": 2000, "fog_score": 0.9})
+    with pytest.raises(store.ConditionalCheckFailedException):
+        tbl.put_item({"corridor_dir": "NH44#NB", "km_index": 30, "last_ping_ms": 1000, "fog_score": 0.54},
+                     expected_last_ping_ms=1000)
+    assert tbl.get_item("NH44#NB", 30)["fog_score"] == pytest.approx(0.9)
+
+
+# --- 3.7 / 3.9 corridor merge absorbs duplicate and hold refreshes severity --------------------
+
+def test_merge_clears_absorbed_corridor_and_hold_refreshes_severity():
+    c1 = {"corridor_dir": "NH44#NB", "corridor_id": "C1", "start_km": 20, "end_km": 22,
+          "status": "CONFIRMED_FOG", "severity": "DENSE", "avg_speed_kmh": 20.0, "created_ms": 1}
+    c2 = {"corridor_dir": "NH44#NB", "corridor_id": "C2", "start_km": 24, "end_km": 26,
+          "status": "CONFIRMED_FOG", "severity": "DENSE", "avg_speed_kmh": 20.0, "created_ms": 2}
+    bridged = {k: {"fog_score": 0.9, "classification": "SUSPECT_FOG", "mean_speed_kmh": 24.0}
+               for k in range(20, 27)}
+    out = merge_corridors("NB", bridged, [c1, c2], 10_000)
+    by_id = {c["corridor_id"]: c for c in out}
+    assert by_id["C1"]["status"] == "CONFIRMED_FOG" and (by_id["C1"]["start_km"], by_id["C1"]["end_km"]) == (20, 26)
+    assert by_id["C2"]["status"] == "CLEARED" and by_id["C2"]["cleared_reason"] == "MERGED"
+
+    lifting = {k: {"fog_score": 0.60, "classification": "SUSPECT_FOG", "mean_speed_kmh": 38.0}
+               for k in range(20, 23)}
+    [held] = merge_corridors("NB", lifting, [c1], 20_000)
+    assert held["status"] == "CONFIRMED_FOG" and held["severity"] == "MODERATE"
+    assert held["avg_speed_kmh"] == pytest.approx(38.0)
+
+
+# --- 2.5 SQS body byte-size split & 2.13 local reset clears outbox/metrics ---------------------
+
+def test_sqs_pack_respects_byte_limit(monkeypatch):
+    monkeypatch.setattr(stream_adapter, "MAX_SQS_BODY_BYTES", 300)
+    bodies = stream_adapter._pack_sqs_bodies([_ping(vehicle_id=f"CAR-{i}") for i in range(6)])
+    assert len(bodies) >= 2
+    assert all(len(b.encode("utf-8")) <= 300 for b in bodies)
+
+
+def test_local_reset_clears_outbox_and_counters():
+    run("DENSE_FOG_KARNAL")
+    assert store.OUTBOX and metrics.COUNTERS
+    scenario_controller.reset_all()
+    assert store.OUTBOX == [] and metrics.COUNTERS == {}
+
+
+def test_pings_aggregated_excludes_out_of_order_and_off_highway():
+    now = clock.now_ms()
+    stream_adapter.publish_pings([
+        make_ping("CAR-M-1", "NB", 20.5, 80.0, now),
+        make_ping("CAR-M-1", "NB", 19.5, 80.0, now - 10_000),  # out of order
+        {"vehicle_id": "OFF-1", "lat": 29.5, "lon": 77.5, "heading_deg": 0.0, "speed_kmh": 80.0, "ts_ms": now},
+    ])
+    assert metrics.COUNTERS["PingsAggregated"] == 1
+    assert metrics.COUNTERS["PingsOutOfOrder"] == 1
+    assert metrics.COUNTERS["PingsOffCorridor"] == 1

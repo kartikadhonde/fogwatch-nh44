@@ -21,7 +21,15 @@ export function CorridorList({ corridors }: { corridors: Corridor[] }) {
                 <td>{c.start_km}–{c.end_km + 1}</td>
                 <td className={c.severity === 'DENSE' ? 'text-fogred' : 'text-amber'}>{c.severity}</td>
                 <td>{c.confidence.toFixed(2)}</td>
-                <td className={c.status === 'CONFIRMED_FOG' ? 'text-fogred' : 'text-clear'}>{c.status}</td>
+                <td className={c.status === 'CONFIRMED_FOG' ? 'text-fogred' : 'text-clear'}>
+                  {c.status}
+                  {c.status === 'CLEARED' && c.cleared_reason === 'SIGNAL_LOST' && (
+                    <span className="ml-1 text-[10px] text-amber">(signal lost)</span>
+                  )}
+                  {c.status === 'CLEARED' && c.cleared_reason === 'MERGED' && (
+                    <span className="ml-1 text-[10px] text-fog-500">(merged)</span>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>

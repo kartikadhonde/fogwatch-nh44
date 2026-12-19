@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { CircleMarker, MapContainer, Marker, Polyline, TileLayer, Tooltip } from 'react-leaflet'
 import L from 'leaflet'
 import { ANCHORS, cellPath, chainageToLatLng, vehicleLatLng } from '../lib/geo'
@@ -19,6 +19,7 @@ const labelIcon = (text: string) =>
   })
 
 export function CorridorMap({ cells, vehicles, alertedIds, selected, onSelect }: Props) {
+  const [tilesFailed, setTilesFailed] = useState(false)
   const byKey = useMemo(() => new Map(cells.map((c) => [`${c.corridor_dir}|${c.km_index}`, c])), [cells])
   const segments = useMemo(() => {
     const out: { dir: 'NB' | 'SB'; km: number; cell?: Cell }[] = []
@@ -28,12 +29,14 @@ export function CorridorMap({ cells, vehicles, alertedIds, selected, onSelect }:
   }, [byKey])
 
   return (
-    <MapContainer center={chainageToLatLng(30)} zoom={11} className="h-full w-full rounded-lg" zoomControl attributionControl>
-      <TileLayer
-        url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-        attribution='&copy; OpenStreetMap contributors'
-        className="dark-tiles"
-      />
+    <div className="relative h-full w-full">
+      <MapContainer center={chainageToLatLng(30)} zoom={11} className="h-full w-full rounded-lg" zoomControl attributionControl>
+        <TileLayer
+          url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+          attribution='&copy; OpenStreetMap contributors'
+          className="dark-tiles"
+          eventHandlers={{ tileerror: () => setTilesFailed(true), tileload: () => setTilesFailed(false) }}
+        />
       {segments.map(({ dir, km, cell }) => {
         const st = cell && cell.unique_vehicles > 0 ? CLASS_STYLE[cell.classification] : null
         const isSel = selected?.dir === `NH44#${dir}` && selected.km === km
@@ -81,6 +84,15 @@ export function CorridorMap({ cells, vehicles, alertedIds, selected, onSelect }:
       {[ANCHORS[0], ANCHORS[2], ANCHORS[3], ANCHORS[4], ANCHORS[ANCHORS.length - 1]].map((a) => (
         <Marker key={a.name} position={[a.lat, a.lon]} icon={labelIcon(a.name)} interactive={false} />
       ))}
-    </MapContainer>
+      </MapContainer>
+      {tilesFailed && (
+        <div
+          role="status"
+          className="pointer-events-none absolute bottom-2 left-2 z-[500] rounded border border-line bg-panel/90 px-2 py-1 text-[11px] text-fog-300"
+        >
+          Base map tiles offline — corridor overlay active
+        </div>
+      )}
+    </div>
   )
 }

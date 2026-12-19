@@ -5,8 +5,10 @@ import logging
 
 from common import stream_adapter
 from common.clock import now_ms
+from common.config import get_settings
 from common.http_envelope import error_response, ok_response, parse_json_body
-from common.store import get_table
+from common.metrics import reset_metrics
+from common.store import OUTBOX, get_table
 from core.simulator import SCENARIOS, build_scenario
 
 log = logging.getLogger("fogwatch.scenarios")
@@ -26,6 +28,10 @@ def reset_all() -> dict:
             n["vehicles"] += 1
     n["alerts"] = vt.delete_partition("ALERT_LOG#NH44")
     corrs.drain_stream()
+    s = get_settings()
+    if s.store_backend == "LOCAL" and s.ingestion_transport == "LOCAL":
+        OUTBOX.clear()
+        reset_metrics()
     return n
 
 

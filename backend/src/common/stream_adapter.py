@@ -21,6 +21,7 @@ from common.http_envelope import from_dynamodb_stream_image
 
 SQS_BATCH = 10
 PINGS_PER_MESSAGE = 50
+MAX_SQS_BODY_BYTES = 240_000
 KINESIS_CHUNK = 500
 MAX_ATTEMPTS = 3
 MESSAGE_GROUP = "NH44"
@@ -69,6 +70,22 @@ def _publish_local(pings: list[dict]) -> dict:
     return {"published": len(pings) - failed, "failed": failed}
 
 
+def _pack_sqs_bodies(pings: list[dict]) -> list[str]:
+    bodies: list[str] = []
+    chunk: list[dict] = []
+    size = 2  # "[]"
+    for p in pings:
+        encoded = len(json.dumps(p).encode("utf-8")) + (2 if chunk else 0)
+        if chunk and (len(chunk) >= PINGS_PER_MESSAGE or size + encoded > MAX_SQS_BODY_BYTES):
+            bodies.append(json.dumps(chunk))
+            chunk, size = [], 2
+        chunk.append(p)
+        size += encoded
+    if chunk:
+        bodies.append(json.dumps(chunk))
+    return bodies
+
+
 def _publish_sqs(pings: list[dict]) -> dict:
     from common.aws_clients import get_sqs_client
     url = get_settings().telemetry_queue_url
@@ -76,7 +93,7 @@ def _publish_sqs(pings: list[dict]) -> dict:
         raise ValueError("TELEMETRY_QUEUE_URL must be configured when INGESTION_TRANSPORT=SQS")
     sqs = get_sqs_client()
     is_fifo = url.endswith(".fifo")
-    bodies = [json.dumps(pings[i:i + PINGS_PER_MESSAGE]) for i in range(0, len(pings), PINGS_PER_MESSAGE)]
+    bodies = _pack_sqs_bodies(pings)
     calls = 0
     for i in range(0, len(bodies), SQS_BATCH):
         entries = []

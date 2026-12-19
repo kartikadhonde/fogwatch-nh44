@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './lib/apiClient'
 import { useDashboard } from './lib/useDashboard'
 import type { ScenarioId } from './lib/types'
@@ -11,9 +11,27 @@ import { AlertFeedPanel } from './components/AlertFeedPanel'
 import { CorridorList } from './components/CorridorList'
 import { CLASS_STYLE } from './lib/style'
 
+function formatAge(ts: number, now: number): string {
+  const sec = Math.max(0, Math.round((now - ts) / 1000))
+  if (sec < 60) return `${sec}s ago`
+  return `${Math.floor(sec / 60)}m ${sec % 60}s ago`
+}
+
 export default function App() {
   const d = useDashboard()
   const [sel, setSel] = useState<{ dir: string; km: number } | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+  const followUpRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => () => clearTimeout(followUpRef.current), [])
+
+  useEffect(() => {
+    if (!d.error && !d.isOffline) return
+    setNow(Date.now())
+    const id = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [d.error, d.isOffline])
+
   const selectedCell = useMemo(
     () => (sel ? d.cells.find((c) => c.corridor_dir === sel.dir && c.km_index === sel.km) ?? null : null),
     [sel, d.cells],
@@ -27,6 +45,10 @@ export default function App() {
     if (id === 'SINGLE_LANE_CRASH') setSel({ dir: 'NH44#NB', km: 40 })
     if (id === 'DEAD_STOP_JAM') setSel({ dir: 'NH44#NB', km: 46 })
     d.refresh()
+    if (d.health?.transport !== 'LOCAL') {
+      clearTimeout(followUpRef.current)
+      followUpRef.current = setTimeout(d.refresh, 1500)
+    }
   }
   const reset = async () => {
     await api.reset()
@@ -45,6 +67,17 @@ export default function App() {
         </div>
         <HealthBadge health={d.health} error={d.error} />
       </header>
+
+      {(d.error || d.isOffline) && d.lastUpdated !== null && (
+        <div
+          role="alert"
+          data-testid="stale-banner"
+          className="rounded-md border border-amber/40 bg-amber/10 px-3 py-2 text-xs text-amber"
+        >
+          {d.isOffline ? 'Browser offline' : d.degraded ? 'Partial API outage' : 'Connection lost'} — showing cached
+          data from {formatAge(d.lastUpdated, now)} ({d.error ?? 'retrying'}).
+        </div>
+      )}
 
       <KpiCards summary={d.summary} />
 

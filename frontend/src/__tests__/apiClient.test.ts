@@ -47,4 +47,12 @@ describe('apiClient', () => {
     expect(err).toBeInstanceOf(ApiError)
     expect(err.code).toBe('TIMEOUT')
   })
+
+  it('maps 502 non-JSON gateway responses to UNAVAILABLE', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('<html>Bad Gateway</html>', { status: 502 }))
+    const err = await request('/api/v1/health').catch((e: ApiError) => e) as ApiError
+    expect(err).toBeInstanceOf(ApiError)
+    expect(err.code).toBe('UNAVAILABLE')
+    expect(err.message).toContain('HTTP 502')
+  })
 })

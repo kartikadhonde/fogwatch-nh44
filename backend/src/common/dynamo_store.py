@@ -1,7 +1,9 @@
 """DynamoDB-backed table with the same interface as store.LocalTable."""
 from __future__ import annotations
 
-from common.aws_clients import get_table as get_ddb_table
+import time
+
+from common.aws_clients import get_dynamodb_resource, get_table as get_ddb_table
 from common.http_envelope import from_dynamodb, to_dynamodb
 
 
@@ -17,10 +19,18 @@ class DynamoTable:
     def _t(self):
         return get_ddb_table(self.name)
 
-    def put_item(self, item: dict, if_not_exists: bool = False) -> None:
-        kw = {"Item": to_dynamodb(item)}
+    def put_item(self, item: dict, if_not_exists: bool = False,
+                 expected_last_ping_ms: int | None = None) -> None:
+        from boto3.dynamodb.conditions import Attr
+        kw: dict = {"Item": to_dynamodb(item)}
+        cond = None
         if if_not_exists:
-            kw["ConditionExpression"] = f"attribute_not_exists({self.pk})"
+            cond = Attr(self.pk).not_exists()
+        if expected_last_ping_ms is not None:
+            ping_cond = Attr("last_ping_ms").eq(expected_last_ping_ms)
+            cond = ping_cond if cond is None else (cond & ping_cond)
+        if cond is not None:
+            kw["ConditionExpression"] = cond
         try:
             self._t.put_item(**kw)
         except self._t.meta.client.exceptions.ConditionalCheckFailedException as exc:
@@ -29,6 +39,23 @@ class DynamoTable:
     def get_item(self, pk, sk) -> dict | None:
         it = self._t.get_item(Key={self.pk: pk, self.sk: sk}, ConsistentRead=True).get("Item")
         return from_dynamodb(it) if it else None
+
+    def batch_get(self, keys: list[tuple]) -> list[dict]:
+        if not keys:
+            return []
+        ddb = get_dynamodb_resource()
+        out: list[dict] = []
+        for i in range(0, len(keys), 100):
+            req = {self.name: {"Keys": [{self.pk: pk, self.sk: sk} for pk, sk in keys[i:i + 100]],
+                               "ConsistentRead": True}}
+            for attempt in range(3):
+                res = ddb.batch_get_item(RequestItems=req)
+                out.extend(from_dynamodb(item) for item in res.get("Responses", {}).get(self.name, []))
+                req = res.get("UnprocessedKeys") or {}
+                if not req:
+                    break
+                time.sleep(0.05 * 2 ** attempt)
+        return out
 
     def _paged(self, **kw) -> list[dict]:
         out, t = [], self._t

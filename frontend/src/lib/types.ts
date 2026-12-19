@@ -14,6 +14,7 @@ export interface Corridor {
   corridor_dir: string; corridor_id: string; start_km: number; end_km: number
   status: 'CONFIRMED_FOG' | 'CLEARED'; severity: 'DENSE' | 'MODERATE'; confidence: number
   avg_speed_kmh: number; cell_count: number; created_ms: number; updated_ms: number
+  cleared_reason?: 'RECOVERED' | 'SIGNAL_LOST' | 'MERGED'
 }
 
 export interface Vehicle {

@@ -42,6 +42,9 @@ export async function request<T>(path: string, opts: Opts = {}, base: string = B
       json = await res.json()
     } catch (e) {
       if (ctrl.signal.aborted) throw e
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        throw new ApiError('UNAVAILABLE', `Service temporarily unavailable (HTTP ${res.status}) — retrying`, res.status)
+      }
       throw new ApiError('BAD_RESPONSE', `Non-JSON response (${res.status})`, res.status)
     }
   } catch (e) {

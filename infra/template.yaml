@@ -419,7 +419,7 @@ Resources:
                 Resource: !GetAtt TelemetryQueue.Arn
               - Sid: ReadWriteStateTables
                 Effect: Allow
-                Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Query']
+                Action: ['dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:PutItem', 'dynamodb:Query']
                 Resource:
                   - !GetAtt CellStateTable.Arn
                   - !GetAtt FogCorridorsTable.Arn

@@ -47,8 +47,9 @@ def merge_corridors(direction: str, cells: dict[int, dict], existing: list[dict]
     out: list[dict] = []
     used: set[str] = set()
     for s, e in confirm_runs:
-        match = next((c for c in existing if c["corridor_id"] not in used
-                      and c["start_km"] <= e + 1 and c["end_km"] >= s - 1), None)
+        matches = [c for c in existing if c["corridor_id"] not in used
+                   and c["start_km"] <= e + 1 and c["end_km"] >= s - 1]
+        match = matches[0] if matches else None
         base = dict(match) if match else {
             "corridor_dir": f"NH44#{direction}",
             "corridor_id": make_corridor_id(direction, s, now_ms),
@@ -57,17 +58,24 @@ def merge_corridors(direction: str, cells: dict[int, dict], existing: list[dict]
         if match:
             used.add(match["corridor_id"])
         base.update(stats(s, e), status="CONFIRMED_FOG", updated_ms=now_ms)
+        base.pop("cleared_reason", None)
         out.append(base)
+        for absorbed in matches[1:]:
+            used.add(absorbed["corridor_id"])
+            cleared = dict(absorbed)
+            cleared.update(status="CLEARED", cleared_reason="MERGED", updated_ms=now_ms)
+            out.append(cleared)
 
     for c in existing:
         if c["corridor_id"] in used:
             continue
         held = next(((s, e) for s, e in hold_runs if s <= c["end_km"] and e >= c["start_km"]), None)
         upd = dict(c)
-        if held:  # hysteresis: keep the confirmed extent while it decays, refresh confidence only
+        if held:  # hysteresis: keep the confirmed extent while it decays, refresh stats
             st = stats(int(c["start_km"]), int(c["end_km"]))
-            upd.update(confidence=st["confidence"], status="CONFIRMED_FOG", updated_ms=now_ms)
+            upd.update(confidence=st["confidence"], avg_speed_kmh=st["avg_speed_kmh"],
+                       severity=st["severity"], status="CONFIRMED_FOG", updated_ms=now_ms)
         else:
-            upd.update(status="CLEARED", updated_ms=now_ms)
+            upd.update(status="CLEARED", cleared_reason="RECOVERED", updated_ms=now_ms)
         out.append(upd)
     return out
