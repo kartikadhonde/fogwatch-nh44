@@ -84,16 +84,31 @@ export default function App() {
       <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[1fr_360px]">
         <div className="flex min-h-[520px] flex-col gap-2">
           <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-line">
-            <CorridorMap cells={d.cells} vehicles={d.vehicles} alertedIds={alertedIds} selected={sel}
+            <CorridorMap cells={d.cells} vehicles={d.vehicles} alertedIds={alertedIds}
+              corridors={d.corridors} alerts={d.alerts} selected={sel}
               onSelect={(dir, km) => setSel({ dir, km })} />
           </div>
-          <ul className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-fog-300">
+          <ul className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-fog-300">
             {Object.entries(CLASS_STYLE).map(([k, v]) => (
               <li key={k} className="flex items-center gap-1.5">
-                <span className="inline-block h-1.5 w-4 rounded" style={{ background: v.color }} />{v.label}
+                <span
+                  className="inline-block h-1.5 w-4 rounded"
+                  style={
+                    k === 'TOLL_NORMAL'
+                      ? { backgroundImage: `repeating-linear-gradient(90deg, ${v.color} 0 4px, transparent 4px 7px)` }
+                      : k === 'CONFIRMED_FOG'
+                        ? { background: v.color, boxShadow: '0 0 8px rgba(255, 90, 78, 0.8)' }
+                        : { background: v.color }
+                  }
+                />
+                {v.label}
               </li>
             ))}
-            <li className="text-fog-500">East line = NB, west line = SB · dots outside the lines = vehicles (amber = alerted)</li>
+            <li className="flex items-center gap-1.5 text-amber">
+              <span className="legend-alert-dot" />
+              Alerted vehicle (upstream warning)
+            </li>
+            <li className="text-fog-500">West line = NB (↑ Kurukshetra), east line = SB (↓ Panipat) · moving dashes = traffic flow speed</li>
           </ul>
         </div>
         <div className="flex flex-col gap-4">

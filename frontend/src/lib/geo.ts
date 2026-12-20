@@ -84,23 +84,34 @@ export function chainageToLatLng(km: number): LL {
   return sampleWithNormal(km).pt
 }
 
-/** Polyline for one 1-km cell, offset perpendicularly so NB (left/west) and SB (right/east) hug the road centerline. */
-export function cellPath(km: number, dir: 'NB' | 'SB', offsetM = 155): LL[] {
+/** Polyline spanning any [startKm, endKm] span along the NH-44 curve, offset perpendicularly. */
+export function spanPath(startKm: number, endKm: number, dir: 'NB' | 'SB', offsetM = 155): LL[] {
+  const lo = Math.max(0, Math.min(TOTAL_KM, Math.min(startKm, endKm)))
+  const hi = Math.max(0, Math.min(TOTAL_KM, Math.max(startKm, endKm)))
   const sign = dir === 'NB' ? 1 : -1
-  const start = sampleWithNormal(km)
-  const end = sampleWithNormal(km + 1)
+  const start = sampleWithNormal(lo)
+  const end = sampleWithNormal(hi)
   const pts: LL[] = [applyOffset(start.pt, start.n, sign * offsetM)]
   for (let i = 1; i < centerline.length - 1; i++) {
-    if (cumKm[i] > km && cumKm[i] < km + 1) {
+    if (cumKm[i] > lo && cumKm[i] < hi) {
       pts.push(applyOffset(centerline[i], vertexNormals[i], sign * offsetM))
     }
   }
-  pts.push(applyOffset(end.pt, end.n, sign * offsetM))
+  if (hi > lo) pts.push(applyOffset(end.pt, end.n, sign * offsetM))
   return pts
 }
 
-export function vehicleLatLng(km: number, dir: string, offsetM = 340): LL {
+/** Polyline for one 1-km cell, offset perpendicularly so NB (left/west) and SB (right/east) hug the road centerline. */
+export function cellPath(km: number, dir: 'NB' | 'SB', offsetM = 155): LL[] {
+  return spanPath(km, km + 1, dir, offsetM)
+}
+
+export function laneLatLng(km: number, dir: string, offsetM = 155): LL {
   const sign = dir.endsWith('NB') ? 1 : -1
   const { pt, n } = sampleWithNormal(km)
   return applyOffset(pt, n, sign * offsetM)
+}
+
+export function vehicleLatLng(km: number, dir: string, offsetM = 340): LL {
+  return laneLatLng(km, dir, offsetM)
 }
