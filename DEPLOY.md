@@ -76,3 +76,7 @@ sam delete --stack-name fogwatch-nh44 --region ap-south-1
 - The SQS queue is FIFO with one message group and Kinesis uses one shard, so the aggregator never runs
   concurrently and cell state can't be overwritten by a parallel batch. Scenario results appear a few
   seconds after the button press; the dashboard polls every 3 s.
+- Reset writes a `META#NH44 / RESET` watermark so in-flight queued telemetry from before Reset is dropped;
+  GSI1 is eventually consistent, so cleared vehicle markers settle within ~1 s on AWS.
+- Alternative pure-CloudFormation deploy (SQS FIFO + S3/CloudFront or HTTP API proxy):
+  `python infra/deploy.py --validate-only` then `python infra/deploy.py --sync-frontend`.

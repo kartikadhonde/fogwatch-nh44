@@ -26,7 +26,31 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE_PATH = ROOT / "infra" / "template.yaml"
 BACKEND_SRC = ROOT / "backend" / "src"
 ANCHORS_PATH = ROOT / "contracts" / "nh44_anchors.json"
+BACKEND_ANCHORS_PATH = BACKEND_SRC / "core" / "nh44_anchors.json"
+FRONTEND_ANCHORS_PATH = ROOT / "frontend" / "src" / "data" / "nh44_anchors.json"
 FRONTEND_DIR = ROOT / "frontend"
+MIME_OVERRIDES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+}
+
+
+def verify_anchor_parity() -> None:
+    expected = hashlib.sha256(ANCHORS_PATH.read_bytes()).hexdigest()
+    for label, path in [("backend", BACKEND_ANCHORS_PATH), ("frontend", FRONTEND_ANCHORS_PATH)]:
+        if path.exists():
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+            if actual != expected:
+                raise RuntimeError(f"{label} nh44_anchors.json drifted from contracts/nh44_anchors.json")
 
 
 def _aws(args: list[str], region: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -114,12 +138,14 @@ def stack_status(stack_name: str, region: str) -> str | None:
     return stacks[0]["StackStatus"] if stacks else None
 
 
-def wait_change_set(cs_arn: str, region: str) -> dict:
-    while True:
+def wait_change_set(cs_arn: str, region: str, timeout_s: float = 300.0) -> dict:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
         resp = _aws_json(["cloudformation", "describe-change-set", "--change-set-name", cs_arn], region)
         if resp["Status"] in ("CREATE_COMPLETE", "FAILED"):
             return resp
         time.sleep(2)
+    raise RuntimeError(f"Timed out waiting for change set {cs_arn} after {timeout_s:.0f}s")
 
 
 def get_outputs(stack_name: str, region: str) -> dict[str, str]:
@@ -135,6 +161,10 @@ def deploy_stack(
     alert_email: str,
     validate_only: bool,
 ) -> dict[str, str]:
+    verify_anchor_parity()
+    if environment != "dev" and allowed_origin == "*":
+        print("WARNING: --allowed-origin '*' is permissive for non-dev environments", file=sys.stderr)
+
     account_id = _aws_json(["sts", "get-caller-identity"], region)["Account"]
     bucket = ensure_artifacts_bucket(account_id, region)
 
@@ -146,6 +176,8 @@ def deploy_stack(
         print(f"Uploaded backend package s3://{bucket}/{code_key}")
 
     status = stack_status(stack_name, region)
+    if status in ("ROLLBACK_FAILED", "UPDATE_ROLLBACK_FAILED"):
+        raise RuntimeError(f"Stack {stack_name} is in {status}; recover or delete it before deploying")
     if status in ("REVIEW_IN_PROGRESS", "ROLLBACK_COMPLETE"):
         _aws(["cloudformation", "delete-stack", "--stack-name", stack_name], region)
         _aws(["cloudformation", "wait", "stack-delete-complete", "--stack-name", stack_name], region)
@@ -153,60 +185,65 @@ def deploy_stack(
 
     cs_type = "UPDATE" if status else "CREATE"
     cs_name = f"deploy-{int(time.time())}"
-    params = [
-        f"ParameterKey=Environment,ParameterValue={environment}",
-        f"ParameterKey=ArtifactsBucket,ParameterValue={bucket}",
-        f"ParameterKey=CodeKey,ParameterValue={code_key}",
-        f"ParameterKey=AllowedOrigin,ParameterValue={allowed_origin}",
-        f"ParameterKey=AlertEmail,ParameterValue={alert_email}",
-    ]
+    params_json = json.dumps([
+        {"ParameterKey": "Environment", "ParameterValue": environment},
+        {"ParameterKey": "ArtifactsBucket", "ParameterValue": bucket},
+        {"ParameterKey": "CodeKey", "ParameterValue": code_key},
+        {"ParameterKey": "AllowedOrigin", "ParameterValue": allowed_origin},
+        {"ParameterKey": "AlertEmail", "ParameterValue": alert_email},
+    ])
+
+    tpl_digest = hashlib.sha256(TEMPLATE_PATH.read_bytes()).hexdigest()
+    template_key = f"templates/{tpl_digest[:12]}.yaml"
+    _aws(["s3", "cp", str(TEMPLATE_PATH), f"s3://{bucket}/{template_key}", "--sse", "AES256"], region)
+    template_url = f"https://{bucket}.s3.{region}.amazonaws.com/{template_key}"
 
     created = _aws_json([
         "cloudformation", "create-change-set",
         "--stack-name", stack_name,
-        "--template-body", f"file://{TEMPLATE_PATH}",
-        "--parameters", *params,
+        "--template-url", template_url,
+        "--parameters", params_json,
         "--capabilities", "CAPABILITY_IAM",
         "--change-set-name", cs_name,
         "--change-set-type", cs_type,
     ], region)
     cs_arn = created["Id"]
-    cs = wait_change_set(cs_arn, region)
+    cleanup = True
+    try:
+        cs = wait_change_set(cs_arn, region)
+        events_resp = _aws_json(["cloudformation", "describe-events", "--change-set-name", cs_arn], region)
+        val_events = [e for e in events_resp.get("OperationEvents", []) if e.get("EventType") == "VALIDATION_ERROR"]
+        for ev in val_events:
+            print(
+                f"[{ev.get('ValidationFailureMode', '')}] {ev.get('ValidationName', '')} "
+                f"{ev.get('LogicalResourceId', '')} {ev.get('ValidationPath', '')}: "
+                f"{ev.get('ValidationStatusReason', '')}"
+            )
 
-    events_resp = _aws_json(["cloudformation", "describe-events", "--change-set-name", cs_arn], region)
-    val_events = [e for e in events_resp.get("OperationEvents", []) if e.get("EventType") == "VALIDATION_ERROR"]
-    for ev in val_events:
-        print(
-            f"[{ev.get('ValidationFailureMode', '')}] {ev.get('ValidationName', '')} "
-            f"{ev.get('LogicalResourceId', '')} {ev.get('ValidationPath', '')}: "
-            f"{ev.get('ValidationStatusReason', '')}"
-        )
+        if any(ev.get("ValidationFailureMode") == "FAIL" for ev in val_events):
+            raise RuntimeError("CloudFormation pre-deployment validation failed")
 
-    if any(ev.get("ValidationFailureMode") == "FAIL" for ev in val_events):
-        _aws(["cloudformation", "delete-change-set", "--change-set-name", cs_arn], region, check=False)
-        if cs_type == "CREATE":
-            _aws(["cloudformation", "delete-stack", "--stack-name", stack_name], region, check=False)
-        raise RuntimeError("CloudFormation pre-deployment validation failed")
+        if cs["Status"] == "FAILED":
+            reason = cs.get("StatusReason", "")
+            if "didn't contain changes" in reason or "No updates are to be performed" in reason:
+                print("No CloudFormation infrastructure changes to apply.")
+                return get_outputs(stack_name, region)
+            raise RuntimeError(f"Change set failed: {reason}")
 
-    if cs["Status"] == "FAILED":
-        reason = cs.get("StatusReason", "")
-        _aws(["cloudformation", "delete-change-set", "--change-set-name", cs_arn], region, check=False)
-        if "didn't contain changes" in reason or "No updates are to be performed" in reason:
-            print("No CloudFormation infrastructure changes to apply.")
-            return get_outputs(stack_name, region)
-        if cs_type == "CREATE":
-            _aws(["cloudformation", "delete-stack", "--stack-name", stack_name], region, check=False)
-        raise RuntimeError(f"Change set failed: {reason}")
+        print(f"Pre-deployment validation passed ({len(val_events)} warnings/notes). Change set ready: {cs_name}")
+        if validate_only:
+            return {}
 
-    print(f"Pre-deployment validation passed ({len(val_events)} warnings/notes). Change set ready: {cs_name}")
-    if validate_only:
-        _aws(["cloudformation", "delete-change-set", "--change-set-name", cs_arn], region)
-        if cs_type == "CREATE":
-            _aws(["cloudformation", "delete-stack", "--stack-name", stack_name], region)
-            _aws(["cloudformation", "wait", "stack-delete-complete", "--stack-name", stack_name], region)
-        return {}
+        cleanup = False
+        _aws(["cloudformation", "execute-change-set", "--change-set-name", cs_arn], region)
+    finally:
+        if cleanup:
+            _aws(["cloudformation", "delete-change-set", "--change-set-name", cs_arn], region, check=False)
+            if cs_type == "CREATE":
+                _aws(["cloudformation", "delete-stack", "--stack-name", stack_name], region, check=False)
+                if validate_only:
+                    _aws(["cloudformation", "wait", "stack-delete-complete", "--stack-name", stack_name], region, check=False)
 
-    _aws(["cloudformation", "execute-change-set", "--change-set-name", cs_arn], region)
     waiter = "stack-update-complete" if cs_type == "UPDATE" else "stack-create-complete"
     print(f"Waiting for {waiter} on {stack_name}...")
     _aws(["cloudformation", "wait", waiter, "--stack-name", stack_name], region)
@@ -227,9 +264,7 @@ def build_and_sync_frontend(outputs: dict[str, str], region: str) -> None:
         if not path.is_file():
             continue
         key = path.relative_to(dist_dir).as_posix()
-        ctype, _ = mimetypes.guess_type(path.name)
-        if path.suffix == ".svg":
-            ctype = "image/svg+xml"
+        ctype = MIME_OVERRIDES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         cache_ctrl = "no-cache, no-store, must-revalidate" if key == "index.html" else "public, max-age=31536000, immutable"
         _aws([
             "s3", "cp", str(path), f"s3://{bucket}/{key}",

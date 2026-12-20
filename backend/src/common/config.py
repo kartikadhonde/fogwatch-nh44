@@ -3,30 +3,6 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from functools import lru_cache
-
-
-@lru_cache(maxsize=8)
-def aws_client(service: str, region: str, max_pool: int = 10):
-    import boto3
-    from botocore.config import Config
-
-    cfg = Config(
-        retries={"total_max_attempts": 3, "mode": "standard"},
-        connect_timeout=5,
-        read_timeout=10,
-        max_pool_connections=max_pool,
-    )
-    return boto3.client(service, region_name=region, config=cfg)
-
-
-@lru_cache(maxsize=4)
-def aws_resource(service: str, region: str):
-    import boto3
-    from botocore.config import Config
-
-    cfg = Config(retries={"total_max_attempts": 3, "mode": "standard"}, connect_timeout=5, read_timeout=10)
-    return boto3.resource(service, region_name=region, config=cfg)
 
 
 @dataclass(frozen=True)

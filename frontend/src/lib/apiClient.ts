@@ -1,4 +1,4 @@
-import type { Alert, Cell, Corridor, Health, ScenarioId, Summary, Vehicle } from './types'
+import type { Alert, Cell, Corridor, Health, ScenarioId, Snapshot, Summary, Vehicle } from './types'
 
 export class ApiError extends Error {
   constructor(public code: string, message: string, public status: number, public details: unknown = {}) {
@@ -18,23 +18,39 @@ interface Opts {
 }
 
 export const REQUEST_TIMEOUT_MS = 8000
+export const MUTATION_TIMEOUT_MS = 20000
+
+function makeRequestId(): string | undefined {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return undefined
+}
 
 export async function request<T>(path: string, opts: Opts = {}, base: string = BASE): Promise<T> {
+  if (opts.signal?.aborted) {
+    throw new DOMException('aborted', 'AbortError')
+  }
+  const method = opts.method ?? 'GET'
   const qs = opts.query ? '?' + new URLSearchParams(opts.query).toString() : ''
   // One controller aborts on either the caller's signal or our timeout, so a stalled
   // connection can never hang a request forever.
   const ctrl = new AbortController()
   let timedOut = false
   const onAbort = () => ctrl.abort()
-  if (opts.signal?.aborted) ctrl.abort()
   opts.signal?.addEventListener('abort', onAbort)
-  const timer = setTimeout(() => { timedOut = true; ctrl.abort() }, opts.timeoutMs ?? REQUEST_TIMEOUT_MS)
+  const timeoutMs = opts.timeoutMs ?? (method === 'POST' ? MUTATION_TIMEOUT_MS : REQUEST_TIMEOUT_MS)
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort() }, timeoutMs)
+  const headers: Record<string, string> = {}
+  if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
+  const rid = makeRequestId()
+  if (rid) headers['X-Request-Id'] = rid
   let res: Response
   let json: { ok?: boolean; data?: T; error?: { code: string; message: string; details?: unknown } }
   try {
     res = await fetch(`${normalizeBase(base)}${path}${qs}`, {
-      method: opts.method ?? 'GET',
-      headers: opts.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      method,
+      headers: Object.keys(headers).length ? headers : undefined,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       signal: ctrl.signal,
     })
@@ -42,6 +58,9 @@ export async function request<T>(path: string, opts: Opts = {}, base: string = B
       json = await res.json()
     } catch (e) {
       if (ctrl.signal.aborted) throw e
+      if (res.status === 429) {
+        throw new ApiError('RATE_LIMITED', 'Too many requests — retrying', 429)
+      }
       if (res.status === 502 || res.status === 503 || res.status === 504) {
         throw new ApiError('UNAVAILABLE', `Service temporarily unavailable (HTTP ${res.status}) — retrying`, res.status)
       }
@@ -53,6 +72,9 @@ export async function request<T>(path: string, opts: Opts = {}, base: string = B
   } finally {
     clearTimeout(timer)
     opts.signal?.removeEventListener('abort', onAbort)
+  }
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    throw new ApiError('BAD_RESPONSE', `Invalid JSON envelope (${res.status})`, res.status)
   }
   if (!json.ok) {
     const e = json.error ?? { code: 'UNKNOWN', message: `HTTP ${res.status}` }
@@ -69,6 +91,8 @@ export const api = {
   alerts: (signal?: AbortSignal) =>
     request<{ alerts: Alert[] }>('/api/v1/alerts', { signal, query: { limit: '50' } }),
   summary: (signal?: AbortSignal) => request<Summary>('/api/v1/metrics/summary', { signal }),
+  snapshot: (signal?: AbortSignal) =>
+    request<Snapshot>('/api/v1/snapshot', { signal, query: { limit: '50' } }),
   runScenario: (scenario_id: ScenarioId, signal?: AbortSignal) =>
     request<{ scenario_id: string; pings_sent: number }>('/api/v1/scenarios/run', {
       method: 'POST', body: { scenario_id }, signal,

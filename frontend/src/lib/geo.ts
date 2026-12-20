@@ -18,7 +18,7 @@ function hav(a: LL, b: LL): number {
   const dLat = (b[0] - a[0]) * toR
   const dLon = (b[1] - a[1]) * toR
   const h = Math.sin(dLat / 2) ** 2 + Math.cos(a[0] * toR) * Math.cos(b[0] * toR) * Math.sin(dLon / 2) ** 2
-  return 2 * R * Math.asin(Math.sqrt(h))
+  return 2 * R * Math.asin(Math.sqrt(Math.min(1, Math.max(0, h))))
 }
 
 const segLen = centerline.slice(1).map((p, i) => hav(centerline[i], p))

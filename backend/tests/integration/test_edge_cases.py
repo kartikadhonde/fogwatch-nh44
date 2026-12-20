@@ -6,6 +6,7 @@ import pytest
 from common import clock, metrics, store, stream_adapter
 from common.store import get_table
 from core.corridor_merger import merge_corridors
+from core import scorer
 from core.scorer import score_cell_v2
 from core.simulator import make_ping
 from handlers import alert_engine, decay_sweeper, read_api, scenario_controller, telemetry_ingest
@@ -217,3 +218,208 @@ def test_pings_aggregated_excludes_out_of_order_and_off_highway():
     assert metrics.COUNTERS["PingsAggregated"] == 1
     assert metrics.COUNTERS["PingsOutOfOrder"] == 1
     assert metrics.COUNTERS["PingsOffCorridor"] == 1
+
+
+# --- Additional audit regressions ---------------------------------------------------------------
+
+def test_ingest_sanitizes_extra_keys_and_strict_fields():
+    extra_ping = {**_ping(), "extra": "X" * 5000}
+    sanitized = telemetry_ingest.sanitize_ping(extra_ping)
+    assert set(sanitized) == set(telemetry_ingest.REQUIRED)
+
+    assert telemetry_ingest.validate_ping(_ping(vehicle_id="   ")) == "BAD_VEHICLE_ID"
+    assert telemetry_ingest.validate_ping(_ping(vehicle_id="CAR#1")) == "BAD_VEHICLE_ID"
+    assert telemetry_ingest.validate_ping(_ping(ts_ms=float(clock.now_ms()) + 0.5)) == "BAD_TS_MS"
+
+    r_nan = scenario_controller.lambda_handler(
+        {"rawPath": "/api/v1/scenarios/run", "body": '{"scenario_id": NaN}'}, None
+    )
+    assert r_nan["statusCode"] == 400 and json.loads(r_nan["body"])["error"]["code"] == "INVALID_JSON"
+
+
+def test_packed_sqs_drops_single_bad_ping_without_failing_valid_batch():
+    from handlers import fog_aggregator
+
+    now = clock.now_ms()
+    good = make_ping("CAR-OK-1", "NB", 20.5, 80.0, now)
+    bad = make_ping("CAR-BAD-1", "NB", 21.5, 0.0, now)
+    bad["speed_kmh"] = -50.0  # bypass make_ping clamp to simulate direct queue poison
+    res = fog_aggregator.lambda_handler(
+        {"Records": [{"eventSource": "aws:sqs", "messageId": "m-pack", "body": json.dumps([good, bad])}]},
+        None,
+    )
+    assert res == {"batchItemFailures": []}
+    assert get_table("vehicles").get_item("VEH#CAR-OK-1", "LATEST") is not None
+    assert get_table("vehicles").get_item("VEH#CAR-BAD-1", "LATEST") is None
+    assert metrics.COUNTERS["PoisonPings"] == 1
+
+
+def test_corrupt_kinesis_base64_isolated_not_crashing():
+    ok_b64 = "eyJ2ZWhpY2xlX2lkIjogIkExIn0="
+    good, bad = stream_adapter.extract_pings({
+        "Records": [
+            {"eventSource": "aws:kinesis", "kinesis": {"sequenceNumber": "s-bad", "data": "%%%not-b64%%%"}},
+            {"eventSource": "aws:kinesis", "kinesis": {"sequenceNumber": "s-ok", "data": ok_b64}},
+        ]
+    })
+    assert bad == ["s-bad"] and len(good) == 1 and good[0][0] == "s-ok"
+
+
+def test_aggregator_does_not_clobber_decayed_stale_neighbor():
+    run("DENSE_FOG_KARNAL")
+    clock.advance(100_000)
+    decay_sweeper.lambda_handler({}, None)
+    decayed_score = get_table("cells").get_item("NH44#NB", 30)["fog_score"]
+    assert decayed_score == pytest.approx(0.5778, abs=1e-4)
+
+    # Ping hits km 28 (whose _expand window includes stale km 30); km 30 must stay decayed.
+    stream_adapter.publish_pings([make_ping("CAR-ADJ-1", "NB", 28.2, 85.0, clock.now_ms())])
+    assert get_table("cells").get_item("NH44#NB", 30)["fog_score"] == pytest.approx(decayed_score, abs=1e-4)
+
+
+def test_decay_sweeper_skips_duplicate_tick_and_writes_signal_lost_once():
+    run("DENSE_FOG_KARNAL")
+    clock.advance(100_000)
+    r1 = decay_sweeper.lambda_handler({}, None)
+    assert r1["decayed"] > 0
+    s1 = get_table("cells").get_item("NH44#NB", 30)["fog_score"]
+    # Duplicate invoke 5 s later must not double-decay.
+    clock.advance(5_000)
+    r_dup = decay_sweeper.lambda_handler({}, None)
+    assert r_dup["decayed"] == 0
+    assert get_table("cells").get_item("NH44#NB", 30)["fog_score"] == pytest.approx(s1, abs=1e-4)
+
+    clock.advance(60_000)
+    decay_sweeper.lambda_handler({}, None)
+    cleared = [c for c in get_table("corridors").query("NH44#NB") if c["status"] == "CLEARED"]
+    assert cleared and all(c["cleared_reason"] == "SIGNAL_LOST" for c in cleared)
+
+
+def test_batch_get_raises_when_unprocessed_keys_persist(monkeypatch):
+    from common import dynamo_store
+
+    class FakeDDB:
+        def batch_get_item(self, RequestItems):
+            return {"Responses": {}, "UnprocessedKeys": RequestItems}
+
+    monkeypatch.setattr(dynamo_store, "get_dynamodb_resource", lambda: FakeDDB())
+    monkeypatch.setattr(dynamo_store.time, "sleep", lambda *_: None)
+    tbl = dynamo_store.DynamoTable("tbl", "pk", "sk")
+    with pytest.raises(RuntimeError, match="unprocessed keys"):
+        tbl.batch_get([("VEH#1", "LATEST")])
+
+
+def test_corridor_merger_shrink_hysteresis_collision_and_partial_reporting():
+    c1 = {"corridor_dir": "NH44#NB", "corridor_id": "FOG-NB-28-100", "start_km": 28, "end_km": 34,
+          "status": "CONFIRMED_FOG", "severity": "DENSE", "avg_speed_kmh": 24.0, "created_ms": 100_000}
+    shrinking = {
+        28: {"fog_score": 0.9, "classification": "SUSPECT_FOG", "mean_speed_kmh": 24.0},
+        29: {"fog_score": 0.9, "classification": "SUSPECT_FOG", "mean_speed_kmh": 24.0},
+        30: {"fog_score": 0.9, "classification": "SUSPECT_FOG", "mean_speed_kmh": 24.0},
+        31: {"fog_score": 0.6, "classification": "SUSPECT_FOG", "mean_speed_kmh": 34.0},
+        32: {"fog_score": 0.6, "classification": "SUSPECT_FOG", "mean_speed_kmh": 34.0},
+    }
+    [kept] = merge_corridors("NB", shrinking, [c1], 110_000)
+    assert (kept["start_km"], kept["end_km"], kept["reporting_cell_count"]) == (28, 32, 5)
+
+    fresh = {k: {"fog_score": 0.9, "classification": "SUSPECT_FOG", "mean_speed_kmh": 24.0} for k in range(28, 31)}
+    [new_c] = merge_corridors("NB", fresh, [], 100_000, known_ids={"FOG-NB-28-100"})
+    assert new_c["corridor_id"] == "FOG-NB-28-100-2"
+
+
+def test_toll_bridging_and_smooth_crawl_ramp():
+    bridged = score_cell_v2(19.0, 2.8, 5, 20.0, 19.0, 5, 20.0, 3)
+    assert bridged["classification"] == "SUSPECT_FOG" and bridged["score"] >= 0.72
+    mid_ramp = score_cell_v2(11.0, 2.0, 5, 90.0, 11.0, 5, 90.0, 3)
+    assert 0.0 < mid_ramp["signals"]["s_crawl"] < 1.0
+
+
+def test_eta_upstream_range_covers_250_kmh():
+    from core import eta_filter
+
+    lo, hi = eta_filter.upstream_range("NB", 40.0, 45.0)
+    assert lo == pytest.approx(0.0) and hi == pytest.approx(39.5)
+    eta, status = eta_filter.eta_to_fog("NB", 0.0, 250.0, 40.0, 45.0)
+    assert status == "ALERT_ELIGIBLE" and eta == pytest.approx(9.6, abs=0.01)
+
+
+def test_haversine_clamps_antipodal_points():
+    from core.geometry import haversine_km
+
+    assert haversine_km(0.0, 0.0, 0.0, 180.0) > 20000.0
+
+
+def test_read_api_validation_snapshot_and_stale_flag():
+    run("DENSE_FOG_KARNAL")
+    r_bad_dir = read_api.lambda_handler(
+        {"rawPath": "/api/v1/corridors", "queryStringParameters": {"direction": "EAST"}}, None
+    )
+    assert r_bad_dir["statusCode"] == 400
+    r_bad_lim = read_api.lambda_handler({"rawPath": "/api/v1/alerts", "queryStringParameters": {"limit": "abc"}}, None)
+    assert r_bad_lim["statusCode"] == 400
+
+    r_snap = read_api.lambda_handler({"rawPath": "/api/v1/snapshot/", "queryStringParameters": {"limit": "2"}}, None)
+    assert r_snap["statusCode"] == 200
+    snap = json.loads(r_snap["body"])["data"]
+    assert snap["summary"]["alerts_total"] == 3 and len(snap["alerts"]) == 2
+    assert any(c["stale"] is False for c in snap["cells"])
+
+    clock.advance(100_000)
+    r_cells = read_api.lambda_handler({"rawPath": "/api/v1/cells", "queryStringParameters": {"direction": "NB"}}, None)
+    assert all(c["stale"] is True for c in json.loads(r_cells["body"])["data"]["cells"])
+
+
+def test_reset_watermark_drops_older_inflight_pings():
+    old_ping = make_ping("CAR-PRE-RESET", "NB", 20.5, 80.0, clock.now_ms())
+    clock.advance(5_000)
+    scenario_controller.reset_all()
+    stream_adapter.publish_pings([old_ping])
+    assert get_table("vehicles").get_item("VEH#CAR-PRE-RESET", "LATEST") is None
+    assert metrics.COUNTERS["PingsDroppedPostReset"] == 1
+
+
+def test_vehicle_id_rejects_trailing_newline():
+    assert telemetry_ingest.validate_ping(_ping(vehicle_id="CAR-1\n")) == "BAD_VEHICLE_ID"
+
+
+def test_toll_dead_stop_outside_fog_and_crawl_ramp():
+    res_toll = score_cell_v2(5.0, 2.0, 5, 20.0, 85.0, 5, 90.0, 0)
+    assert res_toll["classification"] == "TOLL_NORMAL"
+    assert scorer._crawl_signal(11.0, 2.0) == pytest.approx(0.5)
+    assert scorer._crawl_signal(10.0, 2.0) == 0.0
+    assert scorer._crawl_signal(48.0, 2.0) == 0.0
+
+
+def test_apply_corridors_migrates_dedup_only_once_per_merge(monkeypatch):
+    from handlers import fog_aggregator
+
+    calls = []
+    orig = fog_aggregator._migrate_dedup
+
+    def spy(vtab, src_id, dst_id, now):
+        calls.append((src_id, dst_id))
+        return orig(vtab, src_id, dst_id, now)
+
+    monkeypatch.setattr(fog_aggregator, "_migrate_dedup", spy)
+    ctab = get_table("corridors")
+    t0 = clock.now_ms()
+    ctab.put_item({
+        "corridor_dir": "NH44#NB", "corridor_id": "FOG-NB-20-1", "start_km": 20, "end_km": 22,
+        "status": "CONFIRMED_FOG", "severity": "DENSE", "confidence": 0.9, "avg_speed_kmh": 24.0,
+        "cell_count": 3, "created_ms": t0, "updated_ms": t0,
+    })
+    ctab.put_item({
+        "corridor_dir": "NH44#NB", "corridor_id": "FOG-NB-25-1", "start_km": 25, "end_km": 27,
+        "status": "CONFIRMED_FOG", "severity": "DENSE", "confidence": 0.9, "avg_speed_kmh": 24.0,
+        "cell_count": 3, "created_ms": t0 + 1, "updated_ms": t0 + 1,
+    })
+    cells = {
+        "NB": {k: {"fog_score": 0.9, "classification": "CONFIRMED_FOG", "mean_speed_kmh": 24.0} for k in range(20, 28)},
+        "SB": {},
+    }
+    fog_aggregator.apply_corridors(cells, t0 + 2000)
+    assert calls == [("FOG-NB-25-1", "FOG-NB-20-1")]
+
+    calls.clear()
+    fog_aggregator.apply_corridors(cells, t0 + 4000)
+    assert calls == []

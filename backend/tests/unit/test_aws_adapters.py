@@ -178,10 +178,11 @@ def test_frontend_proxy_serves_spa_and_assets(monkeypatch):
             return {"Body": FakeBody(objects[Key])}
 
     monkeypatch.setenv("FRONTEND_BUCKET", "bkt")
-    monkeypatch.setattr(frontend_proxy, "aws_client", lambda *a, **kw: FakeS3())
+    monkeypatch.setattr(frontend_proxy, "get_s3_client", lambda: FakeS3())
 
     r_root = frontend_proxy.lambda_handler({"rawPath": "/"}, None)
     assert r_root["statusCode"] == 200 and "text/html" in r_root["headers"]["Content-Type"]
+    assert r_root["headers"]["X-Content-Type-Options"] == "nosniff"
     assert r_root["isBase64Encoded"] is False
 
     r_spa = frontend_proxy.lambda_handler({"rawPath": "/corridors/28"}, None)
@@ -192,3 +193,13 @@ def test_frontend_proxy_serves_spa_and_assets(monkeypatch):
 
     r_miss = frontend_proxy.lambda_handler({"rawPath": "/assets/nope.js"}, None)
     assert r_miss["statusCode"] == 404
+
+    r_api = frontend_proxy.lambda_handler({"rawPath": "/api/v1/does-not-exist"}, None)
+    assert r_api["statusCode"] == 404
+    assert json.loads(r_api["body"])["error"]["code"] == "NOT_FOUND"
+
+    r_trav = frontend_proxy.lambda_handler({"rawPath": "/%2e%2e/secret"}, None)
+    assert r_trav["statusCode"] == 400
+
+    r_bs = frontend_proxy.lambda_handler({"rawPath": "/a\\b"}, None)
+    assert r_bs["statusCode"] == 400

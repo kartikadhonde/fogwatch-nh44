@@ -8,12 +8,14 @@ export interface Cell {
   corridor_dir: string; km_index: number; mean_speed_kmh: number; std_speed_kmh: number
   unique_vehicles: number; baseline_speed_kmh: number; fog_score: number
   classification: Classification; signals: Signals; last_ping_ms: number; updated_ms: number
+  stale?: boolean
 }
 
 export interface Corridor {
   corridor_dir: string; corridor_id: string; start_km: number; end_km: number
   status: 'CONFIRMED_FOG' | 'CLEARED'; severity: 'DENSE' | 'MODERATE'; confidence: number
-  avg_speed_kmh: number; cell_count: number; created_ms: number; updated_ms: number
+  avg_speed_kmh: number; cell_count: number; reporting_cell_count?: number
+  created_ms: number; updated_ms: number
   cleared_reason?: 'RECOVERED' | 'SIGNAL_LOST' | 'MERGED'
 }
 
@@ -35,6 +37,11 @@ export interface Summary {
 }
 
 export interface Health { status: string; region: string; transport: string; store: string }
+
+export interface Snapshot {
+  health: Health; cells: Cell[]; corridors: Corridor[]; vehicles: Vehicle[]
+  alerts: Alert[]; summary: Summary
+}
 
 export type ScenarioId =
   | 'NORMAL_FLOW' | 'BASTARA_TOLL_NORMAL' | 'SINGLE_LANE_CRASH' | 'DEAD_STOP_JAM'

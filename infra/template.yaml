@@ -60,6 +60,9 @@ Resources:
         mutable: must-never-change
     Properties:
       BillingMode: PAY_PER_REQUEST
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
       SSESpecification:
         SSEEnabled: true
       TimeToLiveSpecification:
@@ -88,6 +91,9 @@ Resources:
         mutable: must-never-change
     Properties:
       BillingMode: PAY_PER_REQUEST
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
       SSESpecification:
         SSEEnabled: true
       TimeToLiveSpecification:
@@ -118,6 +124,9 @@ Resources:
         mutable: must-never-change
     Properties:
       BillingMode: PAY_PER_REQUEST
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
       SSESpecification:
         SSEEnabled: true
       TimeToLiveSpecification:
@@ -382,7 +391,7 @@ Resources:
                 Effect: Allow
                 Action:
                   - 'dynamodb:Query'
-                  - 'dynamodb:Scan'
+                  - 'dynamodb:PutItem'
                   - 'dynamodb:BatchWriteItem'
                   - 'dynamodb:DeleteItem'
                 Resource:
@@ -457,7 +466,7 @@ Resources:
                 Resource: '*'
               - Sid: QueryVehiclesAndLogAlerts
                 Effect: Allow
-                Action: ['dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:DeleteItem']
+                Action: ['dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:DeleteItem']
                 Resource:
                   - !GetAtt VehicleStateTable.Arn
                   - !Sub '${VehicleStateTable.Arn}/index/GSI1'
@@ -494,10 +503,11 @@ Resources:
                 Resource: !Sub '${DecaySweeperLogGroup.Arn}:*'
               - Sid: DecayCellsAndCorridors
                 Effect: Allow
-                Action: ['dynamodb:Query', 'dynamodb:PutItem']
+                Action: ['dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:GetItem']
                 Resource:
                   - !GetAtt CellStateTable.Arn
                   - !GetAtt FogCorridorsTable.Arn
+                  - !GetAtt VehicleStateTable.Arn
               - Sid: FailureDLQ
                 Effect: Allow
                 Action: ['sqs:SendMessage']
@@ -686,7 +696,7 @@ Resources:
       Handler: handlers.alert_engine.lambda_handler
       Role: !GetAtt AlertEngineRole.Arn
       MemorySize: 256
-      Timeout: 30
+      Timeout: 60
       LoggingConfig:
         LogGroup: !Ref AlertEngineLogGroup
       Code:
@@ -725,6 +735,7 @@ Resources:
           STORE_BACKEND: DYNAMODB
           CELL_STATE_TABLE: !Ref CellStateTable
           FOG_CORRIDORS_TABLE: !Ref FogCorridorsTable
+          VEHICLE_STATE_TABLE: !Ref VehicleStateTable
           CLOUDWATCH_NAMESPACE: FogWatch/NH44
 
   ReadApiFunction:
@@ -851,7 +862,7 @@ Resources:
         ThrottlingRateLimit: 25
       AccessLogSettings:
         DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
-        Format: '{"requestId":"$context.requestId","method":"$context.httpMethod","path":"$context.path","status":$context.status,"latencyMs":$context.integrationLatency}'
+        Format: '{"requestId":"$context.requestId","method":"$context.httpMethod","path":"$context.path","status":"$context.status","latencyMs":"$context.integrationLatency"}'
 
   ReadApiIntegration:
     Type: AWS::ApiGatewayV2::Integration
@@ -925,6 +936,13 @@ Resources:
     Properties:
       ApiId: !Ref HttpApi
       RouteKey: 'GET /api/v1/metrics/summary'
+      Target: !Sub 'integrations/${ReadApiIntegration}'
+
+  RouteSnapshot:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /api/v1/snapshot'
       Target: !Sub 'integrations/${ReadApiIntegration}'
 
   RouteTelemetryBatch:
@@ -1025,6 +1043,26 @@ Resources:
         SigningBehavior: always
         SigningProtocol: sigv4
 
+  FrontendResponseHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Condition: UseCloudFront
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${AWS::StackName}-security-headers'
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+
   FrontendDistribution:
     Type: AWS::CloudFront::Distribution
     Condition: UseCloudFront
@@ -1050,6 +1088,7 @@ Resources:
           CachedMethods: [GET, HEAD]
           Compress: true
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ResponseHeadersPolicyId: !Ref FrontendResponseHeadersPolicy
         CustomErrorResponses:
           - ErrorCode: 403
             ResponseCode: 200
@@ -1092,6 +1131,126 @@ Resources:
             Condition:
               Bool:
                 'aws:SecureTransport': 'false'
+
+  # --- Operational CloudWatch Alarms (DLQs & Lambda errors) ---
+  # Intentionally omits alias/aws/sns because CloudWatch Alarms cannot be granted
+  # KMS permissions on the AWS-managed SNS key (notifications would fail silently).
+  OpsAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-ops-alarms'
+
+  OpsAlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref OpsAlertsTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarmsPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: 'sns:Publish'
+            Resource: !Ref OpsAlertsTopic
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AWS::StackName}-*'
+
+  OpsAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref OpsAlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  TelemetryDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Messages landed in FogWatch TelemetryDLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt TelemetryDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  LambdaFailureQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Failed stream or scheduled events landed in LambdaFailureQueue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt LambdaFailureQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  FogAggregatorErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: FogAggregator Lambda invocation errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref FogAggregatorFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  AlertEngineErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: AlertEngine Lambda invocation errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref AlertEngineFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  ReadApiErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: ReadApi Lambda invocation errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ReadApiFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
 
 Outputs:
   ApiBaseUrl:

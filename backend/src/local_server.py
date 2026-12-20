@@ -25,15 +25,30 @@ POST_ROUTES = {
 }
 
 
+MAX_BODY_BYTES = 2_000_000
+
+
 class Handler(BaseHTTPRequestHandler):
-    def _event(self, method: str) -> dict:
+    def _event(self, method: str) -> tuple[dict | None, dict | None]:
         u = urlsplit(self.path)
-        n = int(self.headers.get("Content-Length") or 0)
+        raw_len = self.headers.get("Content-Length")
+        try:
+            n = int(raw_len) if raw_len else 0
+        except ValueError:
+            return None, error_response("INVALID_LENGTH", "Content-Length must be an integer", 400)
+        if n < 0 or n > MAX_BODY_BYTES:
+            return None, error_response("PAYLOAD_TOO_LARGE", f"Body must be 0..{MAX_BODY_BYTES} bytes", 413)
+        body = None
+        if n:
+            try:
+                body = self.rfile.read(n).decode("utf-8")
+            except UnicodeDecodeError:
+                return None, error_response("INVALID_ENCODING", "Request body must be valid UTF-8", 400)
         return {"version": "2.0", "rawPath": u.path, "routeKey": f"{method} {u.path}",
                 "queryStringParameters": dict(parse_qsl(u.query)) or None,
                 "headers": {k.lower(): v for k, v in self.headers.items()},
                 "requestContext": {"requestId": f"req-{uuid.uuid4().hex[:8]}", "http": {"method": method}},
-                "body": self.rfile.read(n).decode() if n else None, "isBase64Encoded": False}
+                "body": body, "isBase64Encoded": False}, None
 
     def _send(self, resp: dict) -> None:
         body = resp["body"].encode()
@@ -53,13 +68,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        ev = self._event("GET")
+        ev, err = self._event("GET")
+        if err:
+            return self._send(err)
         with LOCK:
             self._send(read_api.lambda_handler(ev, None))
 
     def do_POST(self):
-        ev = self._event("POST")
-        fn = POST_ROUTES.get(ev["rawPath"])
+        ev, err = self._event("POST")
+        if err:
+            return self._send(err)
+        fn = POST_ROUTES.get((ev["rawPath"] or "").rstrip("/") or "/")
         if not fn:
             return self._send(error_response("NOT_FOUND", f"no route {ev['rawPath']}", 404, event=ev))
         with LOCK:

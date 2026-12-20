@@ -17,15 +17,17 @@ log = logging.getLogger("fogwatch.scenarios")
 def reset_all() -> dict:
     """Key-addressed reset (no Scan): every partition is derived from known keys."""
     cells, corrs, vt = get_table("cells"), get_table("corridors"), get_table("vehicles")
+    reset_ts = now_ms()
+    vt.put_item({"pk": "META#NH44", "sk": "RESET", "reset_epoch_ms": reset_ts,
+                 "ttl_epoch": reset_ts // 1000 + 3600})
     n = {"cells": 0, "corridors": 0, "dedup": 0, "vehicles": 0, "alerts": 0}
     for d in ("NB", "SB"):
         for c in corrs.query(f"NH44#{d}"):
             n["dedup"] += vt.delete_partition(f"DEDUP#{c['corridor_id']}")
         n["corridors"] += corrs.delete_partition(f"NH44#{d}")
         n["cells"] += cells.delete_partition(f"NH44#{d}")
-        for v in vt.query_gsi1(f"DIR#NH44#{d}", -1.0, 1000.0):
-            vt.delete_item(v["pk"], v["sk"])
-            n["vehicles"] += 1
+        veh_keys = [(v["pk"], v["sk"]) for v in vt.query_gsi1(f"DIR#NH44#{d}", -1.0, 1000.0)]
+        n["vehicles"] += vt.delete_items(veh_keys)
     n["alerts"] = vt.delete_partition("ALERT_LOG#NH44")
     corrs.drain_stream()
     s = get_settings()
@@ -36,13 +38,15 @@ def reset_all() -> dict:
 
 
 def lambda_handler(event, context):
-    path = event.get("rawPath", "")
-    if path.endswith("/reset"):
+    path = (event.get("rawPath") or "").rstrip("/") or "/"
+    if path == "/api/v1/scenarios/reset":
         try:
             return ok_response({"reset": True, "deleted": reset_all()}, event=event)
         except Exception:  # reset is idempotent, so a retry finishes the job
             log.exception("reset failed")
             return error_response("SERVICE_UNAVAILABLE", "Reset did not finish, press Reset again", 503, event=event)
+    if path != "/api/v1/scenarios/run":
+        return error_response("NOT_FOUND", f"no route {event.get('rawPath')}", 404, event=event)
     try:
         body = parse_json_body(event)
     except ValueError as exc:

@@ -20,7 +20,12 @@ def _boto3():
 def _cfg():
     """Fail fast: botocore's 60 s defaults exceed the 15-30 s Lambda timeouts."""
     from botocore.config import Config
-    return Config(connect_timeout=5, read_timeout=10, retries={"total_max_attempts": 3, "mode": "standard"})
+    return Config(
+        connect_timeout=5,
+        read_timeout=10,
+        max_pool_connections=16,
+        retries={"total_max_attempts": 3, "mode": "standard"},
+    )
 
 
 def get_dynamodb_resource():
@@ -45,6 +50,10 @@ def get_sns_client():
 
 def get_cloudwatch_client():
     return _get("cw", lambda: _boto3().client("cloudwatch", region_name=get_settings().aws_region, config=_cfg()))
+
+
+def get_s3_client():
+    return _get("s3", lambda: _boto3().client("s3", region_name=get_settings().aws_region, config=_cfg()))
 
 
 def reset_clients() -> None:

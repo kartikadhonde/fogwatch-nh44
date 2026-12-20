@@ -86,8 +86,8 @@ def _headers() -> dict:
 def _meta(event: dict | None) -> dict:
     rid = None
     if event:
-        rid = (event.get("headers") or {}).get("x-request-id") \
-            or (event.get("requestContext") or {}).get("requestId")
+        headers = {str(k).lower(): v for k, v in (event.get("headers") or {}).items()}
+        rid = headers.get("x-request-id") or (event.get("requestContext") or {}).get("requestId")
     return {"timestamp_ms": now_ms(), "request_id": rid or f"req-{uuid.uuid4().hex[:8]}", "version": "1.0"}
 
 
@@ -103,11 +103,16 @@ def error_response(code: str, message: str, status: int = 400, details: dict | N
     return {"statusCode": status, "headers": _headers(), "body": json.dumps(body)}
 
 
-def parse_json_body(event: dict) -> dict:
+def _reject_json_constant(val: str):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def parse_json_body(event: dict, strict: bool = True) -> dict:
     raw = event.get("body") or "{}"
     if event.get("isBase64Encoded"):
         raw = base64.b64decode(raw).decode()
-    body = json.loads(raw)
+    kw = {"parse_constant": _reject_json_constant} if strict else {}
+    body = json.loads(raw, **kw)
     if not isinstance(body, dict):
         raise ValueError("JSON body must be an object")
     return body

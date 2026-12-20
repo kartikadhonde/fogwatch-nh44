@@ -5,9 +5,9 @@ export const SCENARIOS: { id: ScenarioId; label: string; hint: string; tone: str
   { id: 'NORMAL_FLOW', label: 'Normal Flow (full corridor)', hint: '90 km/h both ways, all 60 km', tone: 'clear' },
   { id: 'BASTARA_TOLL_NORMAL', label: 'Bastara Toll Normal', hint: 'km 15 at 19 km/h, must not alert', tone: 'cyan' },
   { id: 'SINGLE_LANE_CRASH', label: 'Single-Lane Crash', hint: 'NB km 40 at 6 km/h, SB fast', tone: 'amber' },
-  { id: 'DEAD_STOP_JAM', label: 'Dead-Stop Jam', hint: 'km 43–49 stop-and-go both ways', tone: 'violet' },
-  { id: 'DENSE_FOG_KARNAL', label: 'Simulate Dense Fog (Karnal)', hint: 'km 28–34 crawl at 24 km/h', tone: 'fogred' },
-  { id: 'FOG_EXPANSION', label: 'Fog Expansion (km 26–35)', hint: 'Same corridor ID, new drivers only', tone: 'fogred' },
+  { id: 'DEAD_STOP_JAM', label: 'Dead-Stop Jam', hint: 'km 45–48 stop-and-go both ways', tone: 'violet' },
+  { id: 'DENSE_FOG_KARNAL', label: 'Simulate Dense Fog (Karnal)', hint: 'km 28–35 crawl at 24 km/h', tone: 'fogred' },
+  { id: 'FOG_EXPANSION', label: 'Fog Expansion (km 26–36)', hint: 'Same corridor ID, new drivers only', tone: 'fogred' },
   { id: 'FOG_CLEARANCE', label: 'Fog Clearance', hint: 'Speeds recover, corridor clears', tone: 'clear' },
 ]
 
@@ -20,16 +20,16 @@ interface Props { onRun: (id: ScenarioId) => Promise<void>; onReset: () => Promi
 
 export function ScenarioDeck({ onRun, onReset }: Props) {
   const [busy, setBusy] = useState<string | null>(null)
-  const [msg, setMsg] = useState<string | null>(null)
+  const [msg, setMsg] = useState<{ text: string; isError: boolean } | null>(null)
 
   const wrap = (key: string, fn: () => Promise<void>, ok: string) => async () => {
     setBusy(key)
     setMsg(null)
     try {
       await fn()
-      setMsg(ok)
+      setMsg({ text: ok, isError: false })
     } catch (e) {
-      setMsg(`Failed: ${e instanceof Error ? e.message : String(e)}`)
+      setMsg({ text: `Failed: ${e instanceof Error ? e.message : String(e)}`, isError: true })
     } finally {
       setBusy(null)
     }
@@ -60,7 +60,14 @@ export function ScenarioDeck({ onRun, onReset }: Props) {
           </button>
         ))}
       </div>
-      {msg && <p className="mt-2 text-xs text-fog-300" role="status">{msg}</p>}
+      {msg && (
+        <p
+          className={`mt-2 text-xs ${msg.isError ? 'text-fogred' : 'text-fog-300'}`}
+          role={msg.isError ? 'alert' : 'status'}
+        >
+          {msg.text}
+        </p>
+      )}
     </section>
   )
 }

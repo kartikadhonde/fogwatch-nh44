@@ -46,12 +46,24 @@ Resources:
     Type: AWS::Serverless::HttpApi
     Properties:
       StageName: $default
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      AccessLogSettings:
+        DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","method":"$context.httpMethod","path":"$context.path","status":"$context.status","latencyMs":"$context.integrationLatency"}'
       CorsConfiguration:
         AllowOrigins:
           - !Ref AllowedOrigin
         AllowMethods: [GET, POST, OPTIONS]
         AllowHeaders: [Content-Type, X-Request-Id]
         MaxAge: 600
+
+  HttpApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/${AWS::StackName}-http-api'
+      RetentionInDays: 14
 
   # FIFO + one message group serializes the aggregator so CellState read-modify-write
   # never loses samples under concurrent invocations.
@@ -60,18 +72,76 @@ Resources:
     Condition: UseSQS
     Properties:
       FifoQueue: true
-      MessageRetentionPeriod: 86400
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
 
   TelemetryQueue:
     Type: AWS::SQS::Queue
     Condition: UseSQS
     Properties:
       FifoQueue: true
-      VisibilityTimeout: 60
-      MessageRetentionPeriod: 3600
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 86400
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt TelemetryDLQ.Arn
         maxReceiveCount: 3
+
+  LambdaFailureQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  TelemetryDLQTlsPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: UseSQS
+    Properties:
+      Queues: [!Ref TelemetryDLQ]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt TelemetryDLQ.Arn
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  TelemetryQueueTlsPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: UseSQS
+    Properties:
+      Queues: [!Ref TelemetryQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt TelemetryQueue.Arn
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  LambdaFailureQueueTlsPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref LambdaFailureQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt LambdaFailureQueue.Arn
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
 
   # One shard keeps aggregation serial for the same reason (ParallelizationFactor 1).
   TelemetryStream:
@@ -85,8 +155,12 @@ Resources:
 
   CellStateTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
       AttributeDefinitions:
         - { AttributeName: corridor_dir, AttributeType: S }
         - { AttributeName: km_index, AttributeType: N }
@@ -99,8 +173,12 @@ Resources:
 
   FogCorridorsTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
       AttributeDefinitions:
         - { AttributeName: corridor_dir, AttributeType: S }
         - { AttributeName: corridor_id, AttributeType: S }
@@ -115,8 +193,12 @@ Resources:
 
   VehicleStateTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
       AttributeDefinitions:
         - { AttributeName: pk, AttributeType: S }
         - { AttributeName: sk, AttributeType: S }
@@ -140,6 +222,7 @@ Resources:
     Type: AWS::SNS::Topic
     Properties:
       TopicName: !Sub '${AWS::StackName}-fog-alerts'
+      KmsMasterKeyId: alias/aws/sns
 
   FogAlertsEmailSubscription:
     Type: AWS::SNS::Subscription
@@ -187,6 +270,8 @@ Resources:
             TableName: !Ref FogCorridorsTable
         - DynamoDBCrudPolicy:
             TableName: !Ref VehicleStateTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt LambdaFailureQueue.QueueName
         - !If
           - UseSQS
           - Version: '2012-10-17'
@@ -216,34 +301,47 @@ Resources:
     Properties:
       EventSourceArn: !GetAtt TelemetryStream.Arn
       FunctionName: !GetAtt FogAggregatorFunction.Arn
-      StartingPosition: LATEST
+      StartingPosition: TRIM_HORIZON
       BatchSize: 100
       MaximumBatchingWindowInSeconds: 2
+      ParallelizationFactor: 1
       BisectBatchOnFunctionError: true
       MaximumRetryAttempts: 3
+      MaximumRecordAgeInSeconds: 3600
       FunctionResponseTypes: [ReportBatchItemFailures]
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt LambdaFailureQueue.Arn
 
   AlertEngineFunction:
     Type: AWS::Serverless::Function
     Properties:
       Handler: handlers.alert_engine.lambda_handler
+      Timeout: 60
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref VehicleStateTable
         - SNSPublishMessagePolicy:
             TopicName: !GetAtt FogAlertsTopic.TopicName
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt LambdaFailureQueue.QueueName
         - CloudWatchPutMetricPolicy: {}
       Events:
         CorridorConfirmedStream:
           Type: DynamoDB
           Properties:
             Stream: !GetAtt FogCorridorsTable.StreamArn
-            StartingPosition: LATEST
+            StartingPosition: TRIM_HORIZON
             BatchSize: 25
             MaximumBatchingWindowInSeconds: 1
+            ParallelizationFactor: 1
             BisectBatchOnFunctionError: true
             MaximumRetryAttempts: 3
+            MaximumRecordAgeInSeconds: 3600
             FunctionResponseTypes: [ReportBatchItemFailures]
+            DestinationConfig:
+              OnFailure:
+                Destination: !GetAtt LambdaFailureQueue.Arn
             FilterCriteria:
               Filters:
                 - Pattern: '{"eventName": ["INSERT", "MODIFY"], "dynamodb": {"NewImage": {"status": {"S": ["CONFIRMED_FOG"]}}}}'
@@ -252,11 +350,16 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Handler: handlers.decay_sweeper.lambda_handler
+      Timeout: 30
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref CellStateTable
         - DynamoDBCrudPolicy:
             TableName: !Ref FogCorridorsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref VehicleStateTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt LambdaFailureQueue.QueueName
         - CloudWatchPutMetricPolicy: {}
       Events:
         MinuteSweep:
@@ -266,6 +369,8 @@ Resources:
             FlexibleTimeWindow:
               Mode: 'OFF'
             State: ENABLED
+            DeadLetterConfig:
+              Arn: !GetAtt LambdaFailureQueue.Arn
 
   ReadApiFunction:
     Type: AWS::Serverless::Function
@@ -285,6 +390,7 @@ Resources:
         GetVehicles:  { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/vehicles, Method: GET } }
         GetAlerts:    { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/alerts, Method: GET } }
         GetSummary:   { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/metrics/summary, Method: GET } }
+        GetSnapshot:  { Type: HttpApi, Properties: { ApiId: !Ref FogWatchHttpApi, Path: /api/v1/snapshot, Method: GET } }
 
   ScenarioControllerFunction:
     Type: AWS::Serverless::Function

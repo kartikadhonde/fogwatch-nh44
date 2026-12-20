@@ -35,4 +35,11 @@ describe('geo NH-44 alignment', () => {
     const vSb = vehicleLatLng(51, 'NH44#SB', 200)
     expect(vNb[1]).toBeLessThan(vSb[1])
   })
+
+  it('clamps out-of-range chainage safely', () => {
+    const lo = cellPath(-5, 'NB', 100)[0]
+    const hi = cellPath(80, 'NB', 100).at(-1)!
+    expect(Number.isFinite(lo[0]) && Number.isFinite(lo[1])).toBe(true)
+    expect(Number.isFinite(hi[0]) && Number.isFinite(hi[1])).toBe(true)
+  })
 })

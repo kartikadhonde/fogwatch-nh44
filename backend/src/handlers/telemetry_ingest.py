@@ -3,35 +3,50 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 
 from common import stream_adapter
 from common.clock import now_ms
 from common.http_envelope import error_response, ok_response, parse_json_body
 from common.metrics import emit_metric
+from core.eta_filter import MAX_SPEED_KMH
 
 MAX_PINGS = 500
 REQUIRED = ("vehicle_id", "lat", "lon", "heading_deg", "speed_kmh", "ts_ms")
 MAX_VEHICLE_ID_LEN = 64
-MAX_PAST_MS = 300_000    # older reports can't affect the 180 s scoring window
+VEHICLE_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+MAX_PAST_MS = 180_000    # matches fog_aggregator.SAMPLE_WINDOW_MS
 MAX_FUTURE_MS = 30_000   # tolerate small device clock skew only
 log = logging.getLogger("fogwatch.ingest")
 
 
-def validate_ping(p, now: int | None = None) -> str | None:
+def validate_ping_shape(p) -> str | None:
+    """Validate structure and value ranges (shared by HTTP ingest and queue consumer)."""
     if not isinstance(p, dict):
         return "NOT_OBJECT"
     for f in REQUIRED:
         if f not in p:
             return f"MISSING_{f.upper()}"
-    if not isinstance(p["vehicle_id"], str) or not p["vehicle_id"] or len(p["vehicle_id"]) > MAX_VEHICLE_ID_LEN:
+    vid = p["vehicle_id"]
+    if not isinstance(vid, str) or len(vid) > MAX_VEHICLE_ID_LEN or not VEHICLE_ID_RE.fullmatch(vid):
         return "BAD_VEHICLE_ID"
-    for f in REQUIRED[1:]:
+    for f in REQUIRED[1:-1]:
         if isinstance(p[f], bool) or not isinstance(p[f], (int, float)) or not math.isfinite(p[f]):
             return f"BAD_{f.upper()}"
+    ts = p["ts_ms"]
+    if isinstance(ts, bool) or not isinstance(ts, int):
+        return "BAD_TS_MS"
     if not (-90 <= p["lat"] <= 90 and -180 <= p["lon"] <= 180):
         return "BAD_COORDS"
-    if not (0 <= p["speed_kmh"] <= 250) or not (0 <= p["heading_deg"] < 360):
+    if not (0 <= p["speed_kmh"] <= MAX_SPEED_KMH) or not (0 <= p["heading_deg"] < 360):
         return "OUT_OF_RANGE"
+    return None
+
+
+def validate_ping(p, now: int | None = None) -> str | None:
+    err = validate_ping_shape(p)
+    if err:
+        return err
     now = now_ms() if now is None else now
     if p["ts_ms"] < now - MAX_PAST_MS:
         return "STALE_TS"
@@ -40,9 +55,23 @@ def validate_ping(p, now: int | None = None) -> str | None:
     return None
 
 
+def sanitize_ping(p: dict) -> dict:
+    """Keep only contract fields so callers cannot bloat SQS or DynamoDB payloads."""
+    return {
+        "vehicle_id": p["vehicle_id"],
+        "lat": float(p["lat"]),
+        "lon": float(p["lon"]),
+        "heading_deg": float(p["heading_deg"]),
+        "speed_kmh": float(p["speed_kmh"]),
+        "ts_ms": int(p["ts_ms"]),
+    }
+
+
 def lambda_handler(event, context):
     try:
-        body = parse_json_body(event)
+        # Allow non-finite numeric tokens through JSON parse so validate_ping rejects just
+        # the offending ping per index (202 partial accept) instead of dropping the whole batch.
+        body = parse_json_body(event, strict=False)
     except ValueError as exc:
         return error_response("INVALID_JSON", str(exc), 400, event=event)
     pings = body.get("pings")
@@ -54,7 +83,7 @@ def lambda_handler(event, context):
         if reason:
             rejections.append({"index": i, "reason": reason})
         else:
-            valid.append(p)
+            valid.append(sanitize_ping(p))
     if valid:
         try:
             stream_adapter.publish_pings(valid)

@@ -25,7 +25,8 @@ class LocalTable:
         return (item[self.pk], item[self.sk])
 
     def put_item(self, item: dict, if_not_exists: bool = False,
-                 expected_last_ping_ms: int | None = None) -> None:
+                 expected_last_ping_ms: int | None = None,
+                 expected_rev: int | None = None) -> None:
         key = self._key(item)
         with LOCK:
             old = self.items.get(key)
@@ -35,6 +36,10 @@ class LocalTable:
                 old is None or int(old.get("last_ping_ms", -1)) != expected_last_ping_ms
             ):
                 raise ConditionalCheckFailedException(f"{self.name}: {key} last_ping_ms changed")
+            if expected_rev is not None:
+                cur_rev = int(old.get("rev", 0)) if old is not None else 0
+                if cur_rev != expected_rev:
+                    raise ConditionalCheckFailedException(f"{self.name}: {key} rev {cur_rev} != {expected_rev}")
             self.items[key] = to_dynamodb(copy.deepcopy(item))
             if self.stream:
                 self.stream_records.append({
@@ -48,18 +53,22 @@ class LocalTable:
                 })
 
     def get_item(self, pk, sk) -> dict | None:
-        it = self.items.get((pk, sk))
-        return from_dynamodb(copy.deepcopy(it)) if it else None
+        with LOCK:
+            it = self.items.get((pk, sk))
+            return from_dynamodb(copy.deepcopy(it)) if it else None
 
     def batch_get(self, keys: list[tuple]) -> list[dict]:
         with LOCK:
             return [from_dynamodb(copy.deepcopy(self.items[k])) for k in keys if k in self.items]
 
-    def query(self, pk, sk_between: tuple | None = None) -> list[dict]:
+    def query(self, pk, sk_between: tuple | None = None,
+              descending: bool = False, limit: int | None = None) -> list[dict]:
         with LOCK:
             rows = [v for (p, s), v in self.items.items() if p == pk
                     and (sk_between is None or sk_between[0] <= s <= sk_between[1])]
-        rows.sort(key=lambda r: r[self.sk])
+        rows.sort(key=lambda r: r[self.sk], reverse=descending)
+        if limit is not None:
+            rows = rows[:max(0, limit)]
         return [from_dynamodb(copy.deepcopy(r)) for r in rows]
 
     def query_gsi1(self, gsi_pk, lo: float, hi: float) -> list[dict]:
@@ -72,6 +81,15 @@ class LocalTable:
     def delete_item(self, pk, sk) -> None:
         with LOCK:
             self.items.pop((pk, sk), None)
+
+    def delete_items(self, keys: list[tuple]) -> int:
+        with LOCK:
+            removed = 0
+            for k in keys:
+                if k in self.items:
+                    del self.items[k]
+                    removed += 1
+        return removed
 
     def delete_partition(self, pk) -> int:
         with LOCK:

@@ -55,4 +55,24 @@ describe('apiClient', () => {
     expect(err.code).toBe('UNAVAILABLE')
     expect(err.message).toContain('HTTP 502')
   })
+
+  it('maps 429 non-JSON responses to RATE_LIMITED and rejects null JSON bodies', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('Too Many Requests', { status: 429 }))
+    const err429 = await request('/api/v1/health').catch((e: ApiError) => e) as ApiError
+    expect(err429).toBeInstanceOf(ApiError)
+    expect(err429.code).toBe('RATE_LIMITED')
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('null', { status: 200 }))
+    const errNull = await request('/api/v1/health').catch((e: ApiError) => e) as ApiError
+    expect(errNull).toBeInstanceOf(ApiError)
+    expect(errNull.code).toBe('BAD_RESPONSE')
+  })
+
+  it('short-circuits an already-aborted signal without calling fetch', async () => {
+    const f = vi.spyOn(globalThis, 'fetch')
+    const ctrl = new AbortController()
+    ctrl.abort()
+    await expect(request('/api/v1/cells', { signal: ctrl.signal })).rejects.toMatchObject({ name: 'AbortError' })
+    expect(f).not.toHaveBeenCalled()
+  })
 })

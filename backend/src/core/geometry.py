@@ -21,7 +21,7 @@ _ANCHOR_PATHS = [
 def _contract() -> dict:
     for p in _ANCHOR_PATHS:
         if p.exists():
-            return json.loads(p.read_text())
+            return json.loads(p.read_text(encoding="utf-8"))
     raise FileNotFoundError("nh44_anchors.json not found")
 
 
@@ -29,7 +29,7 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp, dl = p2 - p1, math.radians(lon2 - lon1)
     h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * EARTH_R_KM * math.asin(math.sqrt(h))
+    return 2 * EARTH_R_KM * math.asin(math.sqrt(min(1.0, max(0.0, h))))
 
 
 def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

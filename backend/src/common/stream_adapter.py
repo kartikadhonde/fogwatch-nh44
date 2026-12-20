@@ -12,6 +12,7 @@ KINESIS: put_records in chunks of 500, PartitionKey NH44#<vehicle_id>, retrying 
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import time
 import uuid
@@ -75,12 +76,15 @@ def _pack_sqs_bodies(pings: list[dict]) -> list[str]:
     chunk: list[dict] = []
     size = 2  # "[]"
     for p in pings:
-        encoded = len(json.dumps(p).encode("utf-8")) + (2 if chunk else 0)
-        if chunk and (len(chunk) >= PINGS_PER_MESSAGE or size + encoded > MAX_SQS_BODY_BYTES):
+        encoded = len(json.dumps(p).encode("utf-8"))
+        if encoded + 2 > MAX_SQS_BODY_BYTES:
+            raise ValueError(f"single ping exceeds SQS body limit ({encoded} bytes)")
+        sep = 2 if chunk else 0
+        if chunk and (len(chunk) >= PINGS_PER_MESSAGE or size + encoded + sep > MAX_SQS_BODY_BYTES):
             bodies.append(json.dumps(chunk))
-            chunk, size = [], 2
+            chunk, size, sep = [], 2, 0
         chunk.append(p)
-        size += encoded
+        size += encoded + sep
     if chunk:
         bodies.append(json.dumps(chunk))
     return bodies
@@ -152,15 +156,19 @@ def extract_pings(event: dict) -> tuple[list[tuple[str, dict]], list[str]]:
     """Returns ([(item_id, ping)], [failed_item_ids]). An SQS body may hold one ping or a list."""
     good, bad = [], []
     for rec in event.get("Records", []):
-        if rec.get("eventSource") == "aws:kinesis":
-            rid = rec["kinesis"]["sequenceNumber"]
-            raw = base64.b64decode(rec["kinesis"]["data"]).decode("utf-8", "replace")
-        else:
-            rid = rec.get("messageId", "")
-            raw = rec.get("body", "")
         try:
+            if rec.get("eventSource") == "aws:kinesis":
+                rid = rec["kinesis"]["sequenceNumber"]
+                raw = base64.b64decode(rec["kinesis"]["data"], validate=True).decode("utf-8", "replace")
+            else:
+                rid = rec.get("messageId", "")
+                raw = rec.get("body", "")
             payload = json.loads(raw)
-        except (ValueError, TypeError):
+        except (KeyError, ValueError, TypeError, binascii.Error):
+            if rec.get("eventSource") == "aws:kinesis":
+                rid = (rec.get("kinesis") or {}).get("sequenceNumber", "")
+            else:
+                rid = rec.get("messageId", "")
             bad.append(rid)
             continue
         items = payload if isinstance(payload, list) else [payload]

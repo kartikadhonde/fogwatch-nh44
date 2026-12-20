@@ -12,7 +12,7 @@ const EMPTY: DashboardData = {
   health: null, cells: [], corridors: [], vehicles: [], alerts: [], summary: null,
   error: null, lastUpdated: null, degraded: false, isOffline: false,
 }
-const POLL_MS = Number(import.meta.env.VITE_POLL_INTERVAL_MS ?? 3000) || 3000
+const POLL_MS = Math.max(500, Number(import.meta.env.VITE_POLL_INTERVAL_MS ?? 3000) || 3000)
 const MAX_BACKOFF_MS = 30_000
 
 const errMsg = (r: PromiseRejectedResult) => (r.reason instanceof Error ? r.reason.message : String(r.reason))
@@ -31,11 +31,16 @@ export function useDashboard() {
       refresh()
     }
     const onOffline = () => setData((d) => ({ ...d, isOffline: true, health: null, error: 'Browser offline' }))
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) refresh()
+    }
     window.addEventListener('online', onOnline)
     window.addEventListener('offline', onOffline)
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       window.removeEventListener('online', onOnline)
       window.removeEventListener('offline', onOffline)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [refresh])
 
@@ -44,10 +49,13 @@ export function useDashboard() {
     let failures = 0
     let timer: ReturnType<typeof setTimeout> | undefined
 
-    const load = async (): Promise<boolean> => {
+    const load = async (): Promise<boolean | 'paused'> => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        setData((d) => ({ ...d, isOffline: true, health: null, error: 'Browser offline' }))
-        return false
+        setData((d) => (d.isOffline ? d : { ...d, isOffline: true, health: null, error: 'Browser offline' }))
+        return 'paused'
+      }
+      if (typeof document !== 'undefined' && document.hidden) {
+        return 'paused'
       }
       const s = ctrl.signal
       const results = await Promise.allSettled([
@@ -57,6 +65,12 @@ export function useDashboard() {
       const [h, c, co, v, a, sm] = results
       const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
       const anyOk = rejected.length < results.length
+      const error =
+        rejected.length === 0
+          ? null
+          : rejected.length === 1
+            ? errMsg(rejected[0])
+            : `${rejected.length}/${results.length} endpoints failed: ${errMsg(rejected[0])}`
 
       setData((d) => ({
         health: h.status === 'fulfilled' ? h.value : null,
@@ -66,7 +80,7 @@ export function useDashboard() {
         alerts: a.status === 'fulfilled' ? a.value.alerts : d.alerts,
         summary: sm.status === 'fulfilled' ? sm.value : d.summary,
         lastUpdated: anyOk ? Date.now() : d.lastUpdated,
-        error: rejected.length > 0 ? errMsg(rejected[0]) : null,
+        error,
         degraded: anyOk && rejected.length > 0,
         isOffline: false,
       }))
@@ -77,7 +91,7 @@ export function useDashboard() {
     // connections never pile up overlapping requests or hammer an unreachable API.
     const loop = async () => {
       const ok = await load()
-      if (ctrl.signal.aborted) return
+      if (ctrl.signal.aborted || ok === 'paused') return
       failures = ok ? 0 : Math.min(failures + 1, 4)
       const delay = ok ? POLL_MS : Math.min(POLL_MS * 2 ** failures, MAX_BACKOFF_MS)
       timer = setTimeout(loop, delay)

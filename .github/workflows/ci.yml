@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dev dependencies
+        run: pip install -r backend/requirements-dev.txt
+      - name: Check anchor parity
+        run: |
+          python -c "
+          import hashlib, pathlib
+          files = ['contracts/nh44_anchors.json', 'backend/src/core/nh44_anchors.json', 'frontend/src/data/nh44_anchors.json']
+          hashes = {hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() for p in files}
+          assert len(hashes) == 1, f'Anchor mismatch: {files}'
+          "
+      - name: Lint backend
+        run: ruff check backend
+      - name: Run backend tests
+        run: pytest backend -q
+      - name: Lint CloudFormation and SAM templates
+        run: cfn-lint backend/template.yaml infra/template.yaml
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx vitest --run
+      - run: npm run build
